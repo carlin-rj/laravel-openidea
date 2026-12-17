@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const LIMIT: u32 = 20_000;
-const MAX_SLICE_BYTES: usize = 300_000;
+const MAX_SLICE_BYTES: usize = 450_000;
 
 fn is_priority_module_path(rel_path: &str) -> bool {
     [

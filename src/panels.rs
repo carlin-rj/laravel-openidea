@@ -736,12 +736,14 @@ impl Laravel {
             })
             .unwrap_or_default();
         let index_budget = std::time::Duration::from_millis(320);
+        let mut partial_index = false;
         let mut count = |kind: RefKind| {
             if let Some(len) = self.cache.built_len(&root, kind) {
                 len
             } else if started.elapsed() < index_budget {
                 self.cache.get(kind, &project, &root).len()
             } else {
+                partial_index = true;
                 0
             }
         };
@@ -786,6 +788,8 @@ impl Laravel {
         } else {
             self.commands.get(&root).map_or(0, |c| c.len())
         };
+        let scanning =
+            !self.store(&root).ready() || partial_index || !self.commands.contains_key(&root);
         let mode = runner::detect(&project);
         post(
             view,
@@ -801,6 +805,7 @@ impl Laravel {
                 "packages": packages,
                 "counts": counts,
                 "commands": commands,
+                "scanning": scanning,
             }),
         );
         Ok(())
@@ -826,6 +831,10 @@ impl Laravel {
         match id {
             "routes" => {
                 let controllers = self.cache.get(RefKind::Controller, project, root);
+                let controller_map: std::collections::BTreeMap<&str, &Location> = controllers
+                    .iter()
+                    .map(|c| (c.key.as_str(), &c.location))
+                    .collect();
                 let mut seen = BTreeSet::new();
                 let mut rows = Vec::new();
                 for e in self.cache.get(RefKind::RouteAction, project, root).iter() {
@@ -834,10 +843,8 @@ impl Laravel {
                         detail.split_once(" · ").unwrap_or((detail.as_str(), ""));
                     let (method, uri) = head_part.split_once(' ').unwrap_or((head_part, ""));
                     seen.insert((e.location.path.clone(), e.location.range.start.line));
-                    let method_location = controllers
-                        .iter()
-                        .find(|c| c.key == e.key.replace('@', "."))
-                        .map(|c| c.location.clone());
+                    let lookup = e.key.replace('@', ".");
+                    let method_location = controller_map.get(lookup.as_str()).copied();
                     let controller = e
                         .key
                         .split('@')
@@ -857,7 +864,7 @@ impl Laravel {
                             prefix(uri),
                             controller,
                         ],
-                        method_location.as_ref().or(Some(&e.location)),
+                        method_location.or(Some(&e.location)),
                     ));
                 }
                 let cached_actions: std::collections::BTreeMap<String, String> = project
@@ -945,33 +952,72 @@ impl Laravel {
                         .cmp(&b.cells[1])
                         .then_with(|| a.cells[0].cmp(&b.cells[0]))
                 });
-                let tests: Vec<(String, String)> =
-                    crate::project::find(project, root, "tests/**/*.php", 20_000)
+                let mut test_paths = crate::project::find(project, root, "tests/**/*.php", 20_000);
+                test_paths.extend(crate::modules::find_in_enabled(
+                    project,
+                    root,
+                    "Tests/**/*.php",
+                    5000,
+                ));
+                test_paths.sort();
+                test_paths.dedup();
+                let mut test_names: Vec<String> = Vec::new();
+                let mut by_name: std::collections::BTreeMap<String, Vec<usize>> =
+                    std::collections::BTreeMap::new();
+                let mut test_uris: Vec<(usize, Vec<String>)> = Vec::new();
+                for p in test_paths {
+                    let Ok(text) = crate::project::read_listed(project, &p) else {
+                        continue;
+                    };
+                    let idx = test_names.len();
+                    test_names.push(
+                        rel(root, &p)
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    );
+                    let uris: Vec<String> = literals(&text)
+                        .map(str::to_owned)
+                        .collect::<BTreeSet<_>>()
                         .into_iter()
-                        .filter_map(|p| {
-                            let text = crate::project::read_listed(project, &p).ok()?;
-                            Some((
-                                rel(root, &p)
-                                    .rsplit('/')
-                                    .next()
-                                    .unwrap_or_default()
-                                    .to_owned(),
-                                text,
-                            ))
-                        })
                         .collect();
+                    let mut names = BTreeSet::new();
+                    for lit in text.split(['\'', '"']).skip(1).step_by(2) {
+                        if !lit.is_empty()
+                            && lit.len() < 120
+                            && !lit.contains(' ')
+                            && !lit.contains('/')
+                        {
+                            names.insert(lit.to_owned());
+                        }
+                    }
+                    for n in names {
+                        by_name.entry(n).or_default().push(idx);
+                    }
+                    if !uris.is_empty() {
+                        test_uris.push((idx, uris));
+                    }
+                }
                 for r in &mut rows {
-                    let name = r.cells[2].clone();
-                    let uri = r.cells[1].clone();
-                    let hits: Vec<&str> = tests
-                        .iter()
-                        .filter(|(_, t)| {
-                            (!name.is_empty()
-                                && (t.contains(&format!("'{name}'"))
-                                    || t.contains(&format!("\"{name}\""))))
-                                || (uri.len() > 1 && literals(t).any(|l| uri_matches(&uri, l)))
-                        })
-                        .map(|(f, _)| f.as_str())
+                    let name = &r.cells[2];
+                    let uri = &r.cells[1];
+                    let mut matched = BTreeSet::new();
+                    if !name.is_empty()
+                        && let Some(idxs) = by_name.get(name.as_str())
+                    {
+                        matched.extend(idxs.iter().copied());
+                    }
+                    if uri.len() > 1 {
+                        for (idx, uris) in &test_uris {
+                            if !matched.contains(idx) && uris.iter().any(|l| uri_matches(uri, l)) {
+                                matched.insert(*idx);
+                            }
+                        }
+                    }
+                    let hits: Vec<&str> = matched
+                        .into_iter()
+                        .map(|i| test_names[i].as_str())
                         .collect();
                     r.cells.push(match hits.as_slice() {
                         [] => "—".into(),
@@ -1237,9 +1283,10 @@ impl Laravel {
             return Err(Error::NotFound(format!("section {id}")));
         };
         t.rows.truncate(MAX_ROWS * 4);
+        let scanning = CODE_SECTIONS.contains(&id) && !self.store(&root).ready();
         post(
             view,
-            json!({ "type": "section", "id": id, "columns": t.columns, "rows": t.rows, "facets": t.facets, "actions": section_actions(id, &project) }),
+            json!({ "type": "section", "id": id, "columns": t.columns, "rows": t.rows, "facets": t.facets, "actions": section_actions(id, &project), "scanning": scanning }),
         );
         Ok(())
     }

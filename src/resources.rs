@@ -407,9 +407,15 @@ pub fn scan_text(path: &str, text: &str) -> Scan {
                         {
                             e += 1;
                         }
+                        let keep_body = matches!(name, "rules" | "run" | "subscribe" | "casts")
+                            || path.contains("/Http/Controllers/");
                         let body = if tokens.get(e).is_some_and(|t| t.kind == Kind::Open('{')) {
                             let end = matching(&tokens, e);
-                            let b = text[tokens[e].end..start_of(text, &tokens, end)].to_owned();
+                            let b = if keep_body {
+                                text[tokens[e].end..start_of(text, &tokens, end)].to_owned()
+                            } else {
+                                String::new()
+                            };
                             e = end;
                             b
                         } else {

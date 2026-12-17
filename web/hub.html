@@ -613,7 +613,17 @@ $("hub-search").addEventListener("input", () => {
 
 function counted(n, one, many) { return n + " " + (n === 1 ? one : many); }
 
+let scanTimer = null;
+function continueScan(type, id) {
+  clearTimeout(scanTimer);
+  scanTimer = setTimeout(() => {
+    if (type === "overview" && state.section === "overview") send({ type: "overview" });
+    else if (type === "section" && state.section === id) send({ type: "section", id });
+  }, 40);
+}
+
 function go(id) {
+  clearTimeout(scanTimer);
   state.section = id;
   $("open-tab").hidden = false;
   const s = SECTIONS.find((x) => x.id === id);
@@ -3322,11 +3332,14 @@ openidea.onMessage((text) => {
       $("brand-sub").textContent = msg.name + (msg.laravel ? " · " + msg.laravel : "");
       renderNav();
       if (state.section === "overview") renderOverview();
+      if (msg.scanning) continueScan("overview");
       break;
     case "section":
       state.data[msg.id] = msg;
       renderSection(msg.id);
       renderNav();
+      if (msg.scanning) continueScan("section", msg.id);
+      else if (state.overview && state.overview.scanning) send({ type: "overview" });
       break;
     case "commands":
       Object.assign(state, { commands: msg.commands, globals: msg.globals, history: msg.history || [], runner: msg.runner });
