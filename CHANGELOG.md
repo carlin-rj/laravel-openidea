@@ -5,7 +5,7 @@ All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](h
 ## Unreleased
 
 - Classic string route actions (`'Controller@method'`, `'Sub\Controller@method'`, `['uses' => '…']`, `Route::namespace(...)`, `Route::group(['namespace' => ...])`, `Route::controller(…)->group(…)`, `Route::fallback(…)`, and `Route::resource('…', 'Controller')`) now resolve in route parsing, Ctrl+click navigation (class half to the class, method half and inherited parent methods to the method, disambiguated by namespace), and missing-method inspections.
-- Bidirectional route ↔ controller navigation now also supports `nwidart/laravel-modules` (`Modules/<Module>/Routes/` ↔ `Modules/<Module>/Http/Controllers/`, respecting `RouteServiceProvider::$moduleNamespace`) and controller method Ctrl+click / Show Usages to route actions, while keeping `DocumentIndexer` fast on large projects.
+- Bidirectional route ↔ controller navigation now also supports `nwidart/laravel-modules` (`Modules/<Module>/Routes/` ↔ `Modules/<Module>/Http/Controllers/`, respecting `RouteServiceProvider::$moduleNamespace`) and controller method Ctrl+click / Show Usages to route actions, while keeping `DocumentIndexer` fast on large projects. Route → controller Ctrl+click runs before cold project warm-up so large module route indexes cannot exhaust the WASM fuel budget mid-jump; controller method indexes include enabled module controllers.
 
 ## 0.17.1
 

@@ -488,7 +488,8 @@ impl Laravel {
             range: lines.range(text, start, end),
         };
         let mut definitions = Vec::new();
-        if own.starts_with("routes/") {
+        let is_route_file = own.starts_with("routes/") || own.contains("/Routes/");
+        if is_route_file {
             definitions.extend(keyrefs::route_definitions(text));
         } else if let Some(file) = keyrefs::config_file(own) {
             definitions.extend(keyrefs::array_definitions(keyrefs::CONFIG, &file, text));
@@ -502,7 +503,9 @@ impl Laravel {
             return edges;
         }
         edges.definitions = definitions.into_iter().map(anchor).collect();
-        if !usages::indexed(own) || !may_have_key_ref(text) {
+        // Route definition files match may_have_key_ref via `Route::` but must not
+        // rebuild the full route index during DocumentIndexer.
+        if is_route_file || !usages::indexed(own) || !may_have_key_ref(text) {
             return edges;
         }
         let blade = own.ends_with(".blade.php");
@@ -527,7 +530,7 @@ impl Laravel {
                 let range = e.location.range;
                 match kind {
                     RefKind::Route => {
-                        own.starts_with("routes/")
+                        (own.starts_with("routes/") || own.contains("/Routes/"))
                             && !e
                                 .detail
                                 .as_deref()

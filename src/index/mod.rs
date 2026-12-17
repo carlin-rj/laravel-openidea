@@ -243,7 +243,11 @@ impl RefKind {
                 Self::Model | Self::Relation | Self::Scope | Self::Pivot => {
                     p.starts_with("app/") && p.contains("/Models/")
                 }
-                Self::Controller => has(&["app/"]),
+                Self::Controller => {
+                    has(&["app/"])
+                        || (crate::modules::is_module_path(&p) && p.contains("/Http/Controllers/"))
+                        || p == "modules_statuses.json"
+                }
                 Self::Component => has(&["resources/views/components/", "app/View/Components/"]),
                 Self::Livewire => has(&[
                     "app/Livewire/",
@@ -389,8 +393,24 @@ impl Cache {
     pub fn warm_until(&mut self, project: &Project, root: &str, deadline: Instant) -> bool {
         self.load_framework(project, root);
         for kind in RefKind::ALL {
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return false;
+            }
+            // Multi-module Route/Model indexes are built on demand. Starting them
+            // inside a short warm-up slice can exhaust WASM fuel mid-call.
+            if remaining < std::time::Duration::from_millis(400)
+                && matches!(
+                    kind,
+                    RefKind::Route
+                        | RefKind::RouteAction
+                        | RefKind::Model
+                        | RefKind::Relation
+                        | RefKind::Scope
+                        | RefKind::Pivot
+                )
+            {
+                continue;
             }
             self.get(kind, project, root);
         }

@@ -3047,11 +3047,20 @@ impl Providers for Laravel {
         let Some(cursor) = offset(&doc.text, at) else {
             return Vec::new();
         };
+        let own = project::rel(&root, &doc.path).replace('\\', "/");
         if !is_blade(&doc.path) {
             let routes =
                 self.controller_method_routes(&project, &root, &doc.path, &doc.text, cursor);
             if !routes.is_empty() {
                 return routes;
+            }
+            // Resolve route string actions before warm_up: indexing all module routes
+            // inside a cold warm-up slice can exhaust the WASM fuel budget and abort.
+            if own.starts_with("routes/") || modules::route_file_source(&own).is_some() {
+                let targets = self.route_targets(&project, &root, &doc.path, &doc.text, cursor);
+                if !targets.is_empty() {
+                    return targets;
+                }
             }
         }
         if !self.cache.has_framework(&root) {
@@ -3117,13 +3126,6 @@ impl Providers for Laravel {
             && let Some(found) = self.scope_call_definition(&project, &root, doc, cursor)
         {
             return found;
-        }
-        let own = project::rel(&root, &doc.path).replace('\\', "/");
-        if own.starts_with("routes/") || modules::route_file_source(&own).is_some() {
-            let targets = self.route_targets(&project, &root, &doc.path, &doc.text, cursor);
-            if !targets.is_empty() {
-                return targets;
-            }
         }
         let blade = is_blade(&doc.path);
         if php::arg_at(&doc.text, blade, cursor).is_none()
