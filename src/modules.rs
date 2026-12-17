@@ -1,15 +1,9 @@
 use crate::project::{find, rel};
 use openidea_plugin::Project;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const STATUSES: &str = "modules_statuses.json";
 const DEFAULT_ROOT: &str = "Modules";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Module {
-    pub name: String,
-    pub root: String,
-}
 
 fn has_nwidart(project: &Project) -> bool {
     project
@@ -29,53 +23,62 @@ fn statuses(project: &Project) -> Option<BTreeMap<String, bool>> {
     Some(out)
 }
 
-/// Discover enabled `nwidart/laravel-modules` modules under `Modules/`.
-pub fn discover(project: &Project, root: &str) -> Vec<Module> {
+/// Discover enabled `nwidart/laravel-modules` module names under `Modules/`.
+pub fn enabled_names(project: &Project, root: &str) -> BTreeSet<String> {
     if !has_nwidart(project) {
-        return Vec::new();
+        return BTreeSet::new();
     }
-    let status = statuses(project);
-    let mut names: Vec<String> = Vec::new();
-    if let Some(status) = &status {
-        names.extend(
-            status
-                .iter()
-                .filter(|(_, enabled)| **enabled)
-                .map(|(name, _)| name.clone()),
-        );
-    } else {
-        for path in find(project, root, &format!("{DEFAULT_ROOT}/*/module.json"), 500) {
-            let rel_path = rel(root, &path).replace('\\', "/");
-            if let Some(name) = rel_path
-                .strip_prefix(&format!("{DEFAULT_ROOT}/"))
-                .and_then(|rest| rest.split('/').next())
-            {
-                names.push(name.to_owned());
-            }
+    if let Some(status) = statuses(project) {
+        return status
+            .into_iter()
+            .filter(|(_, enabled)| *enabled)
+            .map(|(name, _)| name)
+            .collect();
+    }
+    let mut names = BTreeSet::new();
+    for path in find(project, root, &format!("{DEFAULT_ROOT}/*/module.json"), 500) {
+        let rel_path = rel(root, &path).replace('\\', "/");
+        if let Some(name) = module_of_rel(&rel_path) {
+            names.insert(name.to_owned());
         }
-        if names.is_empty() {
-            for path in find(project, root, &format!("{DEFAULT_ROOT}/*"), 500) {
-                let rel_path = rel(root, &path).replace('\\', "/");
-                if let Some(name) = rel_path.strip_prefix(&format!("{DEFAULT_ROOT}/")) {
-                    let name = name.trim_matches('/');
-                    if !name.is_empty() && !name.contains('/') {
-                        names.push(name.to_owned());
-                    }
+    }
+    if names.is_empty() {
+        for path in find(project, root, &format!("{DEFAULT_ROOT}/*"), 500) {
+            let rel_path = rel(root, &path).replace('\\', "/");
+            if let Some(name) = rel_path.strip_prefix(&format!("{DEFAULT_ROOT}/")) {
+                let name = name.trim_matches('/');
+                if !name.is_empty() && !name.contains('/') {
+                    names.insert(name.to_owned());
                 }
             }
         }
     }
-    names.sort();
-    names.dedup();
     names
+}
+
+pub fn module_of_rel(rel_path: &str) -> Option<&str> {
+    let rest = rel_path.strip_prefix("Modules/")?;
+    let (name, _) = rest.split_once('/')?;
+    (!name.is_empty()).then_some(name)
+}
+
+/// Find files matching `Modules/*/{suffix}` (or `Modules/{suffix}` when `suffix` starts with `**`)
+/// in a single host `find()` call, filtered in memory to enabled modules.
+pub fn find_in_enabled(project: &Project, root: &str, suffix: &str, limit: u32) -> Vec<String> {
+    let enabled = enabled_names(project, root);
+    if enabled.is_empty() {
+        return Vec::new();
+    }
+    let glob = if suffix.starts_with("**") {
+        format!("{DEFAULT_ROOT}/{suffix}")
+    } else {
+        format!("{DEFAULT_ROOT}/*/{suffix}")
+    };
+    find(project, root, &glob, limit)
         .into_iter()
-        .filter(|name| !status.as_ref().is_some_and(|s| s.get(name) == Some(&false)))
-        .map(|name| {
-            let module_root = format!("{DEFAULT_ROOT}/{name}");
-            Module {
-                name,
-                root: module_root,
-            }
+        .filter(|path| {
+            let rel_path = rel(root, path).replace('\\', "/");
+            module_of_rel(&rel_path).is_some_and(|name| enabled.contains(name))
         })
         .collect()
 }
@@ -126,8 +129,7 @@ mod tests {
             "modules_statuses.json",
             r#"{"Billing": true, "Legacy": false, "Order": true}"#,
         );
-        let found = discover(&project(), "/project");
-        let names: Vec<&str> = found.iter().map(|m| m.name.as_str()).collect();
+        let names: Vec<String> = enabled_names(&project(), "/project").into_iter().collect();
         assert_eq!(names, ["Billing", "Order"]);
     }
 
@@ -139,9 +141,8 @@ mod tests {
             r#"{"require":{"nwidart/laravel-modules":"^10.0"}}"#,
         );
         host.add_file("Modules/Billing/module.json", r#"{"name":"Billing"}"#);
-        let found = discover(&project(), "/project");
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].root, "Modules/Billing");
+        let names: Vec<String> = enabled_names(&project(), "/project").into_iter().collect();
+        assert_eq!(names, ["Billing"]);
     }
 
     #[test]

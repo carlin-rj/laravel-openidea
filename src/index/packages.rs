@@ -136,18 +136,23 @@ pub fn commands(project: &Project, root: &str) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut paths = find(project, root, "app/**/Commands/**/*.php", 5000);
     paths.extend(find(project, root, "routes/console.php", 1));
-    for m in crate::modules::discover(project, root) {
-        paths.extend(find(
-            project,
-            root,
-            &format!("{}/Console/**/*.php", m.root),
-            1000,
-        ));
-    }
+    paths.extend(crate::modules::find_in_enabled(
+        project,
+        root,
+        "Console/**/*.php",
+        2000,
+    ));
     for path in paths {
         let Ok(text) = crate::project::read_listed(project, &path) else {
             continue;
         };
+        if !text.contains("signature")
+            && !text.contains("$name")
+            && !text.contains("AsCommand")
+            && !text.contains("command(")
+        {
+            continue;
+        }
         let lines = Lines::new(&text);
         let tokens = tokenize(&text, 0, text.len());
         let mut found: Vec<(String, usize, usize)> = Vec::new();

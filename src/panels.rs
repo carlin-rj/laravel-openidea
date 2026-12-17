@@ -735,7 +735,16 @@ impl Laravel {
                     .collect()
             })
             .unwrap_or_default();
-        let mut count = |kind: RefKind| self.cache.get(kind, &project, &root).len();
+        let index_budget = std::time::Duration::from_millis(320);
+        let mut count = |kind: RefKind| {
+            if let Some(len) = self.cache.built_len(&root, kind) {
+                len
+            } else if started.elapsed() < index_budget {
+                self.cache.get(kind, &project, &root).len()
+            } else {
+                0
+            }
+        };
         let counts = json!({
             "routes": count(RefKind::RouteAction).max(count(RefKind::Route)),
             "models": count(RefKind::Model),
@@ -751,19 +760,32 @@ impl Laravel {
         let mut counts = counts;
         let scan_budget = crate::VIEW_SLICE
             .saturating_sub(started.elapsed())
-            .min(std::time::Duration::from_millis(1200));
-        self.read_project(&project, &root, scan_budget);
+            .min(std::time::Duration::from_millis(200));
+        if !scan_budget.is_zero() {
+            self.read_project(&project, &root, scan_budget);
+        }
         let scan = self.store(&root).scan();
         if let Some(map) = counts.as_object_mut() {
             for (k, v) in sections::counts(&scan, &project, &root) {
                 map.insert(k.to_owned(), json!(v));
             }
-            map.insert(
-                "scopes".into(),
-                json!(self.cache.get(RefKind::Scope, &project, &root).len()),
-            );
+            let scopes = self
+                .cache
+                .built_len(&root, RefKind::Scope)
+                .unwrap_or_else(|| {
+                    if started.elapsed() < index_budget {
+                        self.cache.get(RefKind::Scope, &project, &root).len()
+                    } else {
+                        0
+                    }
+                });
+            map.insert("scopes".into(), json!(scopes));
         }
-        let commands = self.artisan_commands(&project, &root, false).len();
+        let commands = if started.elapsed() < std::time::Duration::from_millis(200) {
+            self.artisan_commands(&project, &root, false).len()
+        } else {
+            self.commands.get(&root).map_or(0, |c| c.len())
+        };
         let mode = runner::detect(&project);
         post(
             view,
@@ -2025,20 +2047,18 @@ impl Laravel {
         }];
         let mut migration_paths =
             crate::project::find(&project, &root, "database/migrations/**/*.php", 5000);
-        for m in crate::modules::discover(&project, &root) {
-            migration_paths.extend(crate::project::find(
-                &project,
-                &root,
-                &format!("{}/Database/Migrations/**/*.php", m.root),
-                1000,
-            ));
-            migration_paths.extend(crate::project::find(
-                &project,
-                &root,
-                &format!("{}/Database/migrations/**/*.php", m.root),
-                1000,
-            ));
-        }
+        migration_paths.extend(crate::modules::find_in_enabled(
+            &project,
+            &root,
+            "Database/Migrations/**/*.php",
+            5000,
+        ));
+        migration_paths.extend(crate::modules::find_in_enabled(
+            &project,
+            &root,
+            "Database/migrations/**/*.php",
+            5000,
+        ));
         migration_paths.sort();
         migration_paths.dedup();
         let migrations: Vec<(String, String)> = migration_paths

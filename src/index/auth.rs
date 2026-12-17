@@ -7,16 +7,14 @@ use std::collections::BTreeSet;
 
 const POLICY_SKIP: [&str; 3] = ["before", "after", "__construct"];
 
-fn calls(project: &Project, root: &str, glob: &str, class: &str, name: &str) -> Vec<Entry> {
+fn calls_in_paths(project: &Project, paths: Vec<String>, class: &str, name: &str) -> Vec<Entry> {
     let mut out = Vec::new();
-    for path in find(project, root, glob, 5000) {
+    let needle = format!("{class}::{name}(");
+    for path in paths {
         let Ok(text) = crate::project::read_listed(project, &path) else {
             continue;
         };
-        if !text
-            .to_ascii_lowercase()
-            .contains(&format!("{class}::{name}("))
-        {
+        if !text.to_ascii_lowercase().contains(&needle) {
             continue;
         }
         let lines = Lines::new(&text);
@@ -41,27 +39,22 @@ fn calls(project: &Project, root: &str, glob: &str, class: &str, name: &str) -> 
 }
 
 pub fn abilities(project: &Project, root: &str) -> Vec<Entry> {
-    let mut out = calls(project, root, "app/**/*.php", "gate", "define");
-    let mods = crate::modules::discover(project, root);
-    for m in &mods {
-        out.extend(calls(
-            project,
-            root,
-            &format!("{}/Providers/**/*.php", m.root),
-            "gate",
-            "define",
-        ));
-    }
+    let mut gate_paths = find(project, root, "app/**/*.php", 5000);
+    gate_paths.extend(crate::modules::find_in_enabled(
+        project,
+        root,
+        "Providers/**/*.php",
+        500,
+    ));
+    let mut out = calls_in_paths(project, gate_paths, "gate", "define");
     let mut seen: BTreeSet<String> = out.iter().map(|e| e.key.clone()).collect();
     let mut policy_paths = find(project, root, "app/**/Policies/**/*.php", 2000);
-    for m in &mods {
-        policy_paths.extend(find(
-            project,
-            root,
-            &format!("{}/Policies/**/*.php", m.root),
-            500,
-        ));
-    }
+    policy_paths.extend(crate::modules::find_in_enabled(
+        project,
+        root,
+        "Policies/**/*.php",
+        1000,
+    ));
     for path in policy_paths {
         let Ok(text) = crate::project::read_listed(project, &path) else {
             continue;
@@ -89,17 +82,14 @@ pub fn abilities(project: &Project, root: &str) -> Vec<Entry> {
 }
 
 pub fn rate_limiters(project: &Project, root: &str) -> Vec<Entry> {
-    let mut out = calls(project, root, "app/**/*.php", "ratelimiter", "for");
-    for m in crate::modules::discover(project, root) {
-        out.extend(calls(
-            project,
-            root,
-            &format!("{}/Providers/**/*.php", m.root),
-            "ratelimiter",
-            "for",
-        ));
-    }
-    out
+    let mut paths = find(project, root, "app/**/*.php", 5000);
+    paths.extend(crate::modules::find_in_enabled(
+        project,
+        root,
+        "Providers/**/*.php",
+        500,
+    ));
+    calls_in_paths(project, paths, "ratelimiter", "for")
 }
 
 #[cfg(test)]

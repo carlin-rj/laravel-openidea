@@ -90,20 +90,18 @@ fn parent_of(class: &Class) -> Option<&str> {
 fn models_in(project: &Project, root: &str) -> Vec<(String, String, Class)> {
     let mut paths = find(project, root, "app/Models/**/*.php", 5000);
     paths.extend(find(project, root, "app/**/Models/**/*.php", 5000));
-    for m in crate::modules::discover(project, root) {
-        paths.extend(find(
-            project,
-            root,
-            &format!("{}/Models/**/*.php", m.root),
-            2000,
-        ));
-        paths.extend(find(
-            project,
-            root,
-            &format!("{}/Entities/**/*.php", m.root),
-            2000,
-        ));
-    }
+    paths.extend(crate::modules::find_in_enabled(
+        project,
+        root,
+        "Models/**/*.php",
+        5000,
+    ));
+    paths.extend(crate::modules::find_in_enabled(
+        project,
+        root,
+        "Entities/**/*.php",
+        5000,
+    ));
     paths.sort();
     paths.dedup();
     let classes: Vec<(String, String, Class)> = paths
@@ -143,6 +141,15 @@ fn inherit(models: &[(String, String, Class)], mut own: Vec<Entry>) -> Vec<Entry
         .iter()
         .filter_map(|(_, _, c)| Some((c.name.as_str(), parent_of(c)?)))
         .collect();
+    let mut by_owner: std::collections::BTreeMap<String, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    let mut defined: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (idx, e) in own.iter().enumerate() {
+        defined.insert(e.key.clone());
+        if let Some((owner, _)) = e.key.split_once('.') {
+            by_owner.entry(owner.to_owned()).or_default().push(idx);
+        }
+    }
     let mut inherited = Vec::new();
     for child in parents.keys() {
         let mut seen = std::collections::BTreeSet::new();
@@ -150,15 +157,15 @@ fn inherit(models: &[(String, String, Class)], mut own: Vec<Entry>) -> Vec<Entry
         while let Some(p) = parent
             && seen.insert(p)
         {
-            let prefix = format!("{p}.");
-            for e in own.iter().filter(|e| e.key.starts_with(&prefix)) {
-                let key = format!("{child}.{}", &e.key[prefix.len()..]);
-                let defined = own
-                    .iter()
-                    .chain(inherited.iter())
-                    .any(|o: &Entry| o.key == key);
-                if !defined {
-                    inherited.push(Entry { key, ..e.clone() });
+            if let Some(indices) = by_owner.get(p) {
+                for &idx in indices {
+                    let e = &own[idx];
+                    if let Some((_, member)) = e.key.split_once('.') {
+                        let key = format!("{child}.{member}");
+                        if defined.insert(key.clone()) {
+                            inherited.push(Entry { key, ..e.clone() });
+                        }
+                    }
                 }
             }
             parent = parents.get(p).copied();

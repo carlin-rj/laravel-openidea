@@ -144,12 +144,12 @@ pub struct Laravel {
     statuses: BTreeMap<String, String>,
 }
 
-const EVENT_SLICE: std::time::Duration = std::time::Duration::from_millis(250);
-const WARM_SLICE: std::time::Duration = std::time::Duration::from_millis(1500);
-const REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_millis(3500);
-const COLD_BUDGET: std::time::Duration = std::time::Duration::from_millis(1800);
+const EVENT_SLICE: std::time::Duration = std::time::Duration::from_millis(120);
+const WARM_SLICE: std::time::Duration = std::time::Duration::from_millis(250);
+const REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_millis(350);
+const COLD_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 const PROVIDER_SLICE: std::time::Duration = std::time::Duration::from_millis(60);
-pub(crate) const VIEW_SLICE: std::time::Duration = std::time::Duration::from_millis(2500);
+pub(crate) const VIEW_SLICE: std::time::Duration = std::time::Duration::from_millis(350);
 
 fn kebab(name: &str) -> String {
     let mut out = String::new();

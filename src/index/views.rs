@@ -18,29 +18,33 @@ pub fn index(project: &Project, root: &str) -> Vec<Entry> {
             })
         })
         .collect();
-    for m in crate::modules::discover(project, root) {
-        let prefix = format!("{}/Resources/views/", m.root);
-        let ns = m.name.to_ascii_lowercase();
-        for path in find(project, root, &format!("{prefix}**/*.php"), 2000) {
-            let relative = rel(root, &path).replace('\\', "/");
-            let Some(inner) = relative.strip_prefix(&prefix) else {
-                continue;
-            };
-            let Some(stem) = inner
-                .strip_suffix(".blade.php")
-                .or_else(|| inner.strip_suffix(".php"))
-            else {
-                continue;
-            };
-            out.push(Entry {
-                key: format!("{ns}::{}", stem.replace('/', ".")),
-                detail: Some(relative),
-                location: Location {
-                    path,
-                    range: Range::default(),
-                },
-            });
-        }
+    for path in crate::modules::find_in_enabled(project, root, "Resources/views/**/*.php", 5000) {
+        let relative = rel(root, &path).replace('\\', "/");
+        let Some(module) = crate::modules::module_of_rel(&relative) else {
+            continue;
+        };
+        let prefix = format!("Modules/{module}/Resources/views/");
+        let Some(inner) = relative.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some(stem) = inner
+            .strip_suffix(".blade.php")
+            .or_else(|| inner.strip_suffix(".php"))
+        else {
+            continue;
+        };
+        out.push(Entry {
+            key: format!(
+                "{}::{}",
+                module.to_ascii_lowercase(),
+                stem.replace('/', ".")
+            ),
+            detail: Some(relative),
+            location: Location {
+                path,
+                range: Range::default(),
+            },
+        });
     }
     out.sort_by(|a, b| a.key.cmp(&b.key));
     out

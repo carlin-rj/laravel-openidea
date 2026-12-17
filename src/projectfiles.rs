@@ -9,6 +9,26 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const LIMIT: u32 = 20_000;
+const MAX_SLICE_BYTES: usize = 300_000;
+
+fn is_priority_module_path(rel_path: &str) -> bool {
+    [
+        "/Http/Controllers/",
+        "/Providers/",
+        "/Http/Requests/",
+        "/Http/Resources/",
+        "/Enums/",
+        "/Observers/",
+        "/Events/",
+        "/Listeners/",
+        "/Policies/",
+        "/Rules/",
+        "/Casts/",
+        "/Services/",
+    ]
+    .iter()
+    .any(|part| rel_path.contains(part))
+}
 
 pub fn scanned(rel_path: &str) -> bool {
     rel_path.ends_with(".php")
@@ -47,9 +67,9 @@ impl Store {
         if self.modules_loaded {
             return;
         }
-        self.module_roots = modules::discover(project, root)
+        self.module_roots = modules::enabled_names(project, root)
             .into_iter()
-            .map(|m| format!("{}/", m.root))
+            .map(|name| format!("Modules/{name}/"))
             .collect();
         self.modules_loaded = true;
     }
@@ -76,19 +96,22 @@ impl Store {
         core.dedup();
         core.reverse();
 
-        let mut mod_paths: Vec<String> = self
-            .module_roots
-            .iter()
-            .flat_map(|dir| find(project, root, &format!("{dir}**/*.php"), LIMIT))
+        let mut mod_paths: Vec<String> = modules::find_in_enabled(project, root, "**/*.php", LIMIT)
+            .into_iter()
             .map(|p| rel(root, &p).replace('\\', "/"))
             .collect();
         mod_paths.sort();
         mod_paths.dedup();
-        mod_paths.reverse();
+        let (mut mod_priority, mut mod_rest): (Vec<String>, Vec<String>) = mod_paths
+            .into_iter()
+            .partition(|p| is_priority_module_path(p));
+        mod_rest.reverse();
+        mod_priority.reverse();
 
-        // Pop core Laravel files before module files so app/ is always ready first.
-        mod_paths.extend(core);
-        self.pending = mod_paths;
+        // Pop order (from back): core Laravel files -> priority module classes -> rest of modules.
+        mod_rest.extend(mod_priority);
+        mod_rest.extend(core);
+        self.pending = mod_rest;
         self.listed = true;
     }
 
@@ -118,10 +141,14 @@ impl Store {
         if !self.listed {
             self.list(project, root);
         }
+        let mut bytes = 0usize;
         while let Some(rel_path) = self.pending.pop() {
             let text = read_listed(project, &crate::project::join(root, &rel_path)).ok();
+            if let Some(t) = text.as_deref() {
+                bytes += t.len();
+            }
             self.put(&rel_path, text.as_deref());
-            if started.elapsed() >= budget {
+            if started.elapsed() >= budget || (!budget.is_zero() && bytes >= MAX_SLICE_BYTES) {
                 break;
             }
         }

@@ -372,6 +372,27 @@ impl Cache {
         if let Some(entries) = self.built.get(&key) {
             return entries.clone();
         }
+        if matches!(kind, RefKind::Route | RefKind::RouteAction) {
+            let started = Instant::now();
+            let (named, actions) = routes::index_all(project, root);
+            let took = started.elapsed().as_millis();
+            if took > SLOW_INDEX_MS {
+                crate::audit::warn(
+                    "index",
+                    format!("indexing routes took {took} ms ({} entries)", named.len()),
+                );
+            }
+            let named = Rc::new(named);
+            let actions = Rc::new(actions);
+            self.built
+                .insert((root.to_owned(), RefKind::Route), named.clone());
+            self.built
+                .insert((root.to_owned(), RefKind::RouteAction), actions.clone());
+            return match kind {
+                RefKind::Route => named,
+                _ => actions,
+            };
+        }
         if matches!(
             kind,
             RefKind::Model | RefKind::Relation | RefKind::Scope | RefKind::Pivot
@@ -509,8 +530,7 @@ fn derived(config: &[Entry], prefix: &str) -> Vec<Entry> {
 fn build(kind: RefKind, project: &Project, root: &str, locale: &str) -> Vec<Entry> {
     match kind {
         RefKind::Config => config::index(project, root),
-        RefKind::Route => routes::index(project, root),
-        RefKind::RouteAction => routes::actions(project, root),
+        RefKind::Route | RefKind::RouteAction => Vec::new(),
         RefKind::View => views::index(project, root),
         RefKind::Env => env::index(project, root),
         RefKind::Translation => lang::index(project, root, locale),

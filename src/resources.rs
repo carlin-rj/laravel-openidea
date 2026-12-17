@@ -783,14 +783,12 @@ pub fn array_pairs(body: &str) -> Vec<(String, String)> {
 pub fn listen_property(project: &Project, root: &str) -> Vec<Listener> {
     let mut out = Vec::new();
     let mut files = find(project, root, "app/Providers/**/*.php", 200);
-    for m in crate::modules::discover(project, root) {
-        files.extend(find(
-            project,
-            root,
-            &format!("{}/Providers/**/*.php", m.root),
-            100,
-        ));
-    }
+    files.extend(crate::modules::find_in_enabled(
+        project,
+        root,
+        "Providers/**/*.php",
+        500,
+    ));
     for file in files {
         let Ok(text) = crate::project::read_listed(project, &file) else {
             continue;
