@@ -165,11 +165,15 @@ fn property(tokens: &[Token], name: &str) -> Option<String> {
 fn classes(
     project: &Project,
     root: &str,
-    glob: &str,
+    globs: &[String],
     keep: impl Fn(&str) -> bool,
 ) -> Vec<(String, String, crate::index::Class)> {
-    let mut paths = find(project, root, glob, 20_000);
+    let mut paths: Vec<String> = globs
+        .iter()
+        .flat_map(|g| find(project, root, g, 20_000))
+        .collect();
     paths.sort();
+    paths.dedup();
     paths
         .into_iter()
         .filter_map(|p| {
@@ -188,7 +192,13 @@ fn class_line(text: &str, class: &crate::index::Class) -> u32 {
 }
 
 pub fn jobs(project: &Project, root: &str) -> Vec<Found> {
-    classes(project, root, "app/**/*.php", |t| t.contains("ShouldQueue"))
+    let mut globs = vec!["app/**/*.php".to_owned()];
+    for m in crate::modules::discover(project, root) {
+        for sub in ["Jobs", "Listeners", "Mail", "Notifications"] {
+            globs.push(format!("{}/{sub}/**/*.php", m.root));
+        }
+    }
+    classes(project, root, &globs, |t| t.contains("ShouldQueue"))
         .into_iter()
         .filter(|(_, text, _)| text.contains("implements") && text.contains("ShouldQueue"))
         .map(|(path, text, class)| {
@@ -220,7 +230,13 @@ pub fn jobs(project: &Project, root: &str) -> Vec<Found> {
 }
 
 pub fn messages(project: &Project, root: &str) -> Vec<Found> {
-    classes(project, root, "app/**/*.php", |t| {
+    let mut globs = vec!["app/**/*.php".to_owned()];
+    for m in crate::modules::discover(project, root) {
+        for sub in ["Mail", "Notifications"] {
+            globs.push(format!("{}/{sub}/**/*.php", m.root));
+        }
+    }
+    classes(project, root, &globs, |t| {
         t.contains("extends Mailable") || t.contains("extends Notification")
     })
     .into_iter()
@@ -253,7 +269,22 @@ pub fn messages(project: &Project, root: &str) -> Vec<Found> {
 
 pub fn tests(project: &Project, root: &str) -> Vec<Found> {
     let mut paths = find(project, root, "tests/**/*.php", 20_000);
+    for m in crate::modules::discover(project, root) {
+        paths.extend(find(
+            project,
+            root,
+            &format!("{}/Tests/**/*.php", m.root),
+            2000,
+        ));
+        paths.extend(find(
+            project,
+            root,
+            &format!("{}/tests/**/*.php", m.root),
+            2000,
+        ));
+    }
     paths.sort();
+    paths.dedup();
     paths
         .into_iter()
         .filter_map(|p| {
@@ -265,8 +296,18 @@ pub fn tests(project: &Project, root: &str) -> Vec<Found> {
             if count == 0 {
                 return None;
             }
-            let path = rel(root, &p).to_owned();
-            let suite = path.split('/').nth(1).unwrap_or_default().to_owned();
+            let path = rel(root, &p).replace('\\', "/");
+            let suite = if let Some(rest) = path.strip_prefix("Modules/") {
+                let mut parts = rest.split('/');
+                let module = parts.next().unwrap_or_default();
+                let _tests = parts.next();
+                match parts.next() {
+                    Some(sub) if !sub.ends_with(".php") => format!("{module}/{sub}"),
+                    _ => module.to_owned(),
+                }
+            } else {
+                path.split('/').nth(1).unwrap_or_default().to_owned()
+            };
             Some(Found {
                 cells: vec![path.clone(), suite, count.to_string()],
                 path,

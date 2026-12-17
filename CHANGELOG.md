@@ -2,6 +2,10 @@
 
 All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+- Hub panel and project indexes now read enabled `nwidart/laravel-modules` (`Modules/<Module>/`) code: classes, controllers, services, requests, enums, providers, bindings, observers, listeners, events, factories, routes, models, views, config, translations, migrations, jobs, mail/notifications, commands, policies, and tests, with `Modules/` files openable directly from Hub rows.
+
 ## 0.17.1
 
 - *Create <Controller>::<method>()* no longer adds a second `use … Request;` when the short name `Request` is already taken, as by `use Illuminate\Support\Facades\Request;`: the PHP file stopped compiling (*name is already in use*) and the controller could no longer load. The new methods now write `\Illuminate\Http\Request` in full in that case, and reuse an alias the file already has for it (`use Illuminate\Http\Request as HttpRequest;`).

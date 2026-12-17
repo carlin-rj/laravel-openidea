@@ -548,9 +548,17 @@ pub fn role(s: &Symbol) -> &'static str {
         "Cast"
     } else if implements(&["Scope"]) || path.contains("/Scopes/") {
         "Scope"
-    } else if extends(&["Factory"]) || path.starts_with("database/factories/") {
+    } else if extends(&["Factory"])
+        || path.starts_with("database/factories/")
+        || path.contains("/Database/Factories/")
+        || path.contains("/Database/factories/")
+    {
         "Factory"
-    } else if extends(&["Seeder"]) || path.starts_with("database/seeders/") {
+    } else if extends(&["Seeder"])
+        || path.starts_with("database/seeders/")
+        || path.contains("/Database/Seeders/")
+        || path.contains("/Database/seeders/")
+    {
         "Seeder"
     } else if path.contains("/View/Components/")
         || extends(&["Component"]) && !path.contains("/Livewire/")
@@ -774,7 +782,16 @@ pub fn array_pairs(body: &str) -> Vec<(String, String)> {
 
 pub fn listen_property(project: &Project, root: &str) -> Vec<Listener> {
     let mut out = Vec::new();
-    for file in find(project, root, "app/Providers/**/*.php", 200) {
+    let mut files = find(project, root, "app/Providers/**/*.php", 200);
+    for m in crate::modules::discover(project, root) {
+        files.extend(find(
+            project,
+            root,
+            &format!("{}/Providers/**/*.php", m.root),
+            100,
+        ));
+    }
+    for file in files {
         let Ok(text) = crate::project::read_listed(project, &file) else {
             continue;
         };

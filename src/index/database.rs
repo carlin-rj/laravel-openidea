@@ -736,7 +736,22 @@ fn file_name(path: &str) -> &str {
 
 fn migrations(project: &Project, root: &str) -> Vec<(String, String)> {
     let mut paths = find(project, root, "database/migrations/**/*.php", 10_000);
+    for m in crate::modules::discover(project, root) {
+        paths.extend(find(
+            project,
+            root,
+            &format!("{}/Database/Migrations/**/*.php", m.root),
+            2000,
+        ));
+        paths.extend(find(
+            project,
+            root,
+            &format!("{}/Database/migrations/**/*.php", m.root),
+            2000,
+        ));
+    }
     paths.sort_by(|a, b| file_name(a).cmp(file_name(b)).then_with(|| a.cmp(b)));
+    paths.dedup();
     paths
         .into_iter()
         .filter_map(|p| {

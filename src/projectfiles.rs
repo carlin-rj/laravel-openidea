@@ -1,4 +1,5 @@
 use crate::hierarchy::{self, ProjectSymbol};
+use crate::modules;
 use crate::project::{find, read_listed, rel};
 use crate::resources::{self, Scan};
 use crate::usages::{self, GLOBS};
@@ -20,12 +21,15 @@ pub fn scanned(rel_path: &str) -> bool {
         ]
         .iter()
         .any(|dir| rel_path.starts_with(dir))
-            || matches!(rel_path, "bootstrap/app.php" | "bootstrap/providers.php"))
+            || matches!(rel_path, "bootstrap/app.php" | "bootstrap/providers.php")
+            || modules::is_scanned_path(rel_path))
 }
 
 #[derive(Default)]
 pub struct Store {
     listed: bool,
+    modules_loaded: bool,
+    module_roots: Vec<String>,
     pending: Vec<String>,
     usages: usages::Index,
     scans: BTreeMap<String, Scan>,
@@ -39,17 +43,52 @@ impl Store {
         self.listed && self.pending.is_empty()
     }
 
+    fn ensure_modules(&mut self, project: &Project, root: &str) {
+        if self.modules_loaded {
+            return;
+        }
+        self.module_roots = modules::discover(project, root)
+            .into_iter()
+            .map(|m| format!("{}/", m.root))
+            .collect();
+        self.modules_loaded = true;
+    }
+
+    fn tracks(&self, rel_path: &str) -> bool {
+        usages::indexed(rel_path)
+            || (rel_path.ends_with(".php")
+                && self
+                    .module_roots
+                    .iter()
+                    .any(|prefix| rel_path.starts_with(prefix)))
+    }
+
     fn list(&mut self, project: &Project, root: &str) {
-        let mut paths: Vec<String> = GLOBS
+        self.modules_loaded = false;
+        self.ensure_modules(project, root);
+        let mut core: Vec<String> = GLOBS
             .iter()
             .flat_map(|glob| find(project, root, glob, LIMIT))
             .map(|p| rel(root, &p).replace('\\', "/"))
             .filter(|r| !r.starts_with("bootstrap/cache/"))
             .collect();
-        paths.sort();
-        paths.dedup();
-        paths.reverse();
-        self.pending = paths;
+        core.sort();
+        core.dedup();
+        core.reverse();
+
+        let mut mod_paths: Vec<String> = self
+            .module_roots
+            .iter()
+            .flat_map(|dir| find(project, root, &format!("{dir}**/*.php"), LIMIT))
+            .map(|p| rel(root, &p).replace('\\', "/"))
+            .collect();
+        mod_paths.sort();
+        mod_paths.dedup();
+        mod_paths.reverse();
+
+        // Pop core Laravel files before module files so app/ is always ready first.
+        mod_paths.extend(core);
+        self.pending = mod_paths;
         self.listed = true;
     }
 
@@ -91,7 +130,13 @@ impl Store {
 
     pub fn update(&mut self, project: &Project, root: &str, path: &str) {
         let rel_path = rel(root, path).replace('\\', "/");
-        if !usages::indexed(&rel_path) {
+        if matches!(rel_path.as_str(), "composer.json" | "modules_statuses.json") {
+            self.modules_loaded = false;
+            self.listed = false;
+            return;
+        }
+        self.ensure_modules(project, root);
+        if !self.tracks(&rel_path) {
             return;
         }
         self.pending.retain(|p| *p != rel_path);

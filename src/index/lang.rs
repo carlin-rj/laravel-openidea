@@ -41,6 +41,43 @@ pub fn index(project: &Project, root: &str, locale: &str) -> Vec<Entry> {
             }
         }
     }
+    for m in crate::modules::discover(project, root) {
+        let dir = format!("{}/Resources/lang/", m.root);
+        let ns = m.name.to_ascii_lowercase();
+        for glob in [format!("{dir}**/*.php"), format!("{dir}*.json")] {
+            for path in find(project, root, &glob, 500) {
+                let relative = rel(root, &path).replace('\\', "/");
+                let Some(inner) = relative.strip_prefix(&dir) else {
+                    continue;
+                };
+                let Ok(text) = crate::project::read_listed(project, &path) else {
+                    continue;
+                };
+                let entries = if let Some(file_locale) = inner.strip_suffix(".json") {
+                    json(file_locale, &path, &text)
+                } else {
+                    let Some((file_locale, file)) = inner.split_once('/') else {
+                        continue;
+                    };
+                    if file_locale == "vendor" {
+                        continue;
+                    }
+                    let prefix =
+                        format!("{ns}::{}", file.trim_end_matches(".php").replace('/', "."));
+                    php(file_locale, &prefix, &path, &text)
+                };
+                for (entry_locale, mut entry) in entries {
+                    if inner.ends_with(".json") {
+                        entry.key = format!("{ns}::{}", entry.key);
+                    }
+                    by_key
+                        .entry(entry.key.clone())
+                        .or_default()
+                        .push((entry_locale == locale, entry));
+                }
+            }
+        }
+    }
     by_key
         .into_values()
         .flat_map(|mut v| {

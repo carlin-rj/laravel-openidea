@@ -28,8 +28,9 @@ const HISTORY_SIZE: usize = 20;
 const MAX_ROWS: usize = 5000;
 const MAX_OUTPUT: usize = 400_000;
 const MAX_MESSAGE: usize = 900_000;
-const PROJECT_DIRS: [&str; 10] = [
+const PROJECT_DIRS: [&str; 11] = [
     "app/",
+    "Modules/",
     "routes/",
     "config/",
     "database/",
@@ -705,6 +706,7 @@ impl Laravel {
     }
 
     fn overview(&mut self, view: &str, ctx: &Invocation) -> Result<(), Error> {
+        let started = std::time::Instant::now();
         let (project, root) = project(ctx)?;
         let env_value = |key: &str| {
             [".env", ".env.example"].iter().find_map(|f| {
@@ -747,7 +749,11 @@ impl Laravel {
             "openapi": count(RefKind::OpenApi),
         });
         let mut counts = counts;
-        let scan = self.cached_scan(&project, &root);
+        let scan_budget = crate::VIEW_SLICE
+            .saturating_sub(started.elapsed())
+            .min(std::time::Duration::from_millis(1200));
+        self.read_project(&project, &root, scan_budget);
+        let scan = self.store(&root).scan();
         if let Some(map) = counts.as_object_mut() {
             for (k, v) in sections::counts(&scan, &project, &root) {
                 map.insert(k.to_owned(), json!(v));
@@ -2017,14 +2023,31 @@ impl Laravel {
                 line: entry.location.range.start.line + 1,
             }],
         }];
-        let migrations: Vec<(String, String)> =
-            crate::project::find(&project, &root, "database/migrations/**/*.php", 5000)
-                .into_iter()
-                .filter_map(|p| {
-                    let r = rel(&root, &p).to_owned();
-                    project.read_file(&r).ok().map(|t| (r, t))
-                })
-                .collect();
+        let mut migration_paths =
+            crate::project::find(&project, &root, "database/migrations/**/*.php", 5000);
+        for m in crate::modules::discover(&project, &root) {
+            migration_paths.extend(crate::project::find(
+                &project,
+                &root,
+                &format!("{}/Database/Migrations/**/*.php", m.root),
+                1000,
+            ));
+            migration_paths.extend(crate::project::find(
+                &project,
+                &root,
+                &format!("{}/Database/migrations/**/*.php", m.root),
+                1000,
+            ));
+        }
+        migration_paths.sort();
+        migration_paths.dedup();
+        let migrations: Vec<(String, String)> = migration_paths
+            .into_iter()
+            .filter_map(|p| {
+                let r = rel(&root, &p).to_owned();
+                project.read_file(&r).ok().map(|t| (r, t))
+            })
+            .collect();
         let found = modelmap::migrations(&migrations, &table);
         if !found.is_empty() {
             groups.push(Group {
@@ -2528,5 +2551,163 @@ mod tests {
             assert!(svg.trim_start().starts_with("<svg"), "{file}");
         }
         assert!(!hub.contains("__ICONS__"));
+    }
+
+    #[test]
+    fn hub_reads_enabled_nwidart_modules_and_skips_disabled() {
+        let host = openidea_plugin::mock::MockHost::install();
+        host.add_file("artisan", "");
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^10.0"}}"#,
+        );
+        host.add_file(
+            "modules_statuses.json",
+            r#"{"Billing": true, "Legacy": false}"#,
+        );
+        host.add_file(
+            "Modules/Billing/Http/Controllers/InvoiceController.php",
+            "<?php\nnamespace Modules\\Billing\\Http\\Controllers;\nclass InvoiceController extends Controller {\n    public function index() {}\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Services/BillingService.php",
+            "<?php\nnamespace Modules\\Billing\\Services;\nclass BillingService {}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Models/Invoice.php",
+            "<?php\nnamespace Modules\\Billing\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass Invoice extends Model {\n    public function scopePaid($q) {}\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Routes/api.php",
+            "<?php\nuse Modules\\Billing\\Http\\Controllers\\InvoiceController;\nRoute::get('/billing/invoices', [InvoiceController::class, 'index'])->name('billing.invoices.index');\n",
+        );
+        host.add_file(
+            "Modules/Billing/Config/config.php",
+            "<?php\nreturn ['currency' => 'USD'];\n",
+        );
+        host.add_file(
+            "Modules/Billing/Resources/views/invoices/show.blade.php",
+            "<div>Invoice</div>\n",
+        );
+        host.add_file(
+            "Modules/Billing/Resources/lang/en/messages.php",
+            "<?php\nreturn ['paid' => 'Paid'];\n",
+        );
+        host.add_file(
+            "Modules/Billing/Database/Migrations/2026_01_01_000000_create_invoices_table.php",
+            "<?php\nSchema::create('invoices', function (Blueprint $table) {\n    $table->id();\n});\n",
+        );
+        host.add_file(
+            "Modules/Billing/Jobs/SyncInvoiceJob.php",
+            "<?php\nnamespace Modules\\Billing\\Jobs;\nclass SyncInvoiceJob implements ShouldQueue {\n    public $queue = 'billing';\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Mail/InvoiceSent.php",
+            "<?php\nnamespace Modules\\Billing\\Mail;\nclass InvoiceSent extends Mailable {}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Console/SyncBilling.php",
+            "<?php\nnamespace Modules\\Billing\\Console;\nclass SyncBilling extends Command {\n    protected $signature = 'billing:sync';\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Policies/InvoicePolicy.php",
+            "<?php\nnamespace Modules\\Billing\\Policies;\nclass InvoicePolicy {\n    public function refund($user) {}\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Tests/Feature/InvoiceTest.php",
+            "<?php\nclass InvoiceTest {\n    public function test_creates_invoice() {}\n}\n",
+        );
+        host.add_file(
+            "Modules/Legacy/Services/OldService.php",
+            "<?php\nnamespace Modules\\Legacy\\Services;\nclass OldService {}\n",
+        );
+        host.add_file(
+            "Modules/Legacy/Models/OldModel.php",
+            "<?php\nnamespace Modules\\Legacy\\Models;\nclass OldModel extends Model {}\n",
+        );
+
+        let project = openidea_plugin::host::projects().unwrap().remove(0);
+        assert_eq!(
+            project_relative(
+                &project,
+                "/project",
+                "Modules/Billing/Services/BillingService.php"
+            )
+            .as_deref(),
+            Some("Modules/Billing/Services/BillingService.php")
+        );
+
+        let mut plugin = Laravel::default();
+        let mut scan = None;
+        let first_col = |t: Option<Table>| -> Vec<String> {
+            t.unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r.cells[0].clone())
+                .collect()
+        };
+
+        let controllers =
+            first_col(plugin.build_section(&project, "/project", "controllers", &mut scan));
+        assert!(
+            controllers.contains(&"InvoiceController".to_owned()),
+            "{controllers:?}"
+        );
+        let classes = first_col(plugin.build_section(&project, "/project", "classes", &mut scan));
+        assert!(
+            classes.contains(&"BillingService".to_owned()),
+            "{classes:?}"
+        );
+        assert!(!classes.contains(&"OldService".to_owned()), "{classes:?}");
+
+        let routes = plugin
+            .build_section(&project, "/project", "routes", &mut scan)
+            .unwrap();
+        assert!(
+            routes
+                .rows
+                .iter()
+                .any(|r| r.cells[1] == "/billing/invoices"),
+            "{:?}",
+            routes.rows
+        );
+        let models = first_col(plugin.build_section(&project, "/project", "models", &mut scan));
+        assert!(models.contains(&"Invoice".to_owned()), "{models:?}");
+        assert!(!models.contains(&"OldModel".to_owned()), "{models:?}");
+        let tables = first_col(plugin.build_section(&project, "/project", "database", &mut scan));
+        assert!(tables.contains(&"invoices".to_owned()), "{tables:?}");
+        let views = first_col(plugin.build_section(&project, "/project", "views", &mut scan));
+        assert!(
+            views.contains(&"billing::invoices.show".to_owned()),
+            "{views:?}"
+        );
+        let config = first_col(plugin.build_section(&project, "/project", "config", &mut scan));
+        assert!(
+            config.contains(&"billing.currency".to_owned()),
+            "{config:?}"
+        );
+        let translations =
+            first_col(plugin.build_section(&project, "/project", "translations", &mut scan));
+        assert!(
+            translations.contains(&"billing::messages.paid".to_owned()),
+            "{translations:?}"
+        );
+        let queues = first_col(plugin.build_section(&project, "/project", "queues", &mut scan));
+        assert!(queues.contains(&"SyncInvoiceJob".to_owned()), "{queues:?}");
+        let mail = first_col(plugin.build_section(&project, "/project", "mail", &mut scan));
+        assert!(mail.contains(&"InvoiceSent".to_owned()), "{mail:?}");
+        let tests = first_col(plugin.build_section(&project, "/project", "tests", &mut scan));
+        assert!(
+            tests.contains(&"Modules/Billing/Tests/Feature/InvoiceTest.php".to_owned()),
+            "{tests:?}"
+        );
+
+        let commands = plugin.cache.get(RefKind::Command, &project, "/project");
+        assert!(
+            commands.iter().any(|e| e.key == "billing:sync"),
+            "{commands:?}"
+        );
+        let abilities = plugin.cache.get(RefKind::Ability, &project, "/project");
+        assert!(abilities.iter().any(|e| e.key == "refund"), "{abilities:?}");
     }
 }

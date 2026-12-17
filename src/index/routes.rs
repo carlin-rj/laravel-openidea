@@ -21,9 +21,24 @@ pub struct Route {
     pub action: Option<(String, String)>,
 }
 
+fn route_files(project: &Project, root: &str) -> Vec<String> {
+    let mut paths = find(project, root, "routes/**/*.php", 1000);
+    for m in crate::modules::discover(project, root) {
+        paths.extend(find(
+            project,
+            root,
+            &format!("{}/Routes/**/*.php", m.root),
+            200,
+        ));
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 pub fn index(project: &Project, root: &str) -> Vec<Entry> {
     let mut out = Vec::new();
-    for path in find(project, root, "routes/**/*.php", 1000) {
+    for path in route_files(project, root) {
         let Ok(text) = crate::project::read_listed(project, &path) else {
             continue;
         };
@@ -138,7 +153,7 @@ pub fn cached(text: &str) -> Vec<Cached> {
 
 pub fn actions(project: &Project, root: &str) -> Vec<Entry> {
     let mut out = Vec::new();
-    for path in find(project, root, "routes/**/*.php", 1000) {
+    for path in route_files(project, root) {
         let Ok(text) = crate::project::read_listed(project, &path) else {
             continue;
         };
