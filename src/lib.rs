@@ -4387,6 +4387,45 @@ Post::where('');
     }
 
     #[test]
+    fn config_keys_in_psr4_packages_list_sibling_usages_without_prefix_collisions() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/","Acme\\Carriers\\":"packages/carriers/"}}}"#,
+        );
+        let carriers = "<?php\nreturn [\n    'express' => [\n        'vn' => ['url' => 'https://vn.example.test'],\n        'my' => ['url' => 'https://my.example.test'],\n        'my_v2' => ['url' => 'https://my2.example.test'],\n    ],\n];\n";
+        host.add_file("config/carriers.php", carriers);
+        host.add_file(
+            "packages/carriers/Client.php",
+            "<?php\nnamespace Acme\\Carriers;\nclass Client {\n    public function vn() { return config('carriers.express.vn'); }\n    public function my() { return config('carriers.express.my'); }\n    public function myV2() { return config('carriers.express.my_v2'); }\n}\n",
+        );
+        let mut plugin = Laravel::default();
+        let doc = doc("config/carriers.php", carriers);
+        let paths_and_lines = |locs: Vec<Location>| -> Vec<(String, u32)> {
+            locs.into_iter()
+                .map(|l| {
+                    (
+                        l.path.trim_start_matches("/project/").to_owned(),
+                        l.range.start.line,
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            paths_and_lines(plugin.definition(&doc, at(carriers, "'vn'", 0))),
+            [("packages/carriers/Client.php".to_owned(), 3)]
+        );
+        assert_eq!(
+            paths_and_lines(plugin.definition(&doc, at(carriers, "'my'", 0))),
+            [("packages/carriers/Client.php".to_owned(), 4)]
+        );
+        assert_eq!(
+            paths_and_lines(plugin.definition(&doc, at(carriers, "my_v2", 0))),
+            [("packages/carriers/Client.php".to_owned(), 5)]
+        );
+    }
+
+    #[test]
     fn models_extending_a_model_inherit_its_relations_and_scopes() {
         let host = setup();
         host.add_file(

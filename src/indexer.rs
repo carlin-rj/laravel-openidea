@@ -349,10 +349,14 @@ impl Laravel {
             return edges;
         }
         edges.definitions = definitions.into_iter().map(anchor).collect();
-        if !usages::indexed(&own) {
-            return edges;
+        {
+            let store = self.store(&root);
+            store.ensure_roots(&project);
+            if !store.tracks(&own) {
+                return edges;
+            }
+            store.set_config_usages(&own, text);
         }
-        self.store(&root).set_config_usages(&own, text);
         let blade = own.ends_with(".blade.php");
         let scope = crate::scope_of(text);
         let mut known: BTreeMap<RefKind, BTreeSet<String>> = BTreeMap::new();

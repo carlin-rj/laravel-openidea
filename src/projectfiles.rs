@@ -30,6 +30,7 @@ pub fn scanned(rel_path: &str) -> bool {
 pub struct Store {
     listed: bool,
     pending: Vec<String>,
+    extra_roots: Vec<String>,
     usages: usages::Index,
     scans: BTreeMap<String, Scan>,
     file_symbols: BTreeMap<String, Vec<ProjectSymbol>>,
@@ -68,7 +69,15 @@ impl Store {
     }
 
     fn list(&mut self, project: &Project, root: &str) {
-        let mut paths: Vec<String> = GLOBS
+        let composer = project.read_file("composer.json").unwrap_or_default();
+        self.extra_roots = usages::psr4_roots(&composer);
+        let mut globs: Vec<String> = GLOBS.iter().map(|g| (*g).to_owned()).collect();
+        for dir in &self.extra_roots {
+            globs.push(format!("{dir}**/*.php"));
+        }
+        globs.sort();
+        globs.dedup();
+        let mut paths: Vec<String> = globs
             .iter()
             .flat_map(|glob| find(project, root, glob, LIMIT))
             .map(|p| rel(root, &p).replace('\\', "/"))
@@ -119,9 +128,22 @@ impl Store {
         self.ready()
     }
 
+    pub fn tracks(&self, rel_path: &str) -> bool {
+        usages::indexed_in(rel_path, &self.extra_roots)
+    }
+
+    pub fn ensure_roots(&mut self, project: &Project) {
+        if self.listed || !self.extra_roots.is_empty() {
+            return;
+        }
+        let composer = project.read_file("composer.json").unwrap_or_default();
+        self.extra_roots = usages::psr4_roots(&composer);
+    }
+
     pub fn update(&mut self, project: &Project, root: &str, path: &str) {
         let rel_path = rel(root, path).replace('\\', "/");
-        if !usages::indexed(&rel_path) {
+        self.ensure_roots(project);
+        if !self.tracks(&rel_path) {
             return;
         }
         self.pending.retain(|p| *p != rel_path);
@@ -253,6 +275,51 @@ mod tests {
             store
                 .config_usages("/project", "app.mail", "config/app.php")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn indexes_config_usages_under_composer_psr4_paths() {
+        let host = MockHost::install();
+        host.add_file("artisan", "");
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/","Acme\\Carriers\\":"packages/carriers/"}}}"#,
+        );
+        host.add_file(
+            "config/carriers.php",
+            "<?php\nreturn [\n    'express' => [\n        'vn' => ['url' => 'https://vn.example.test'],\n        'my' => ['url' => 'https://my.example.test'],\n        'my_v2' => ['url' => 'https://my2.example.test'],\n    ],\n];\n",
+        );
+        host.add_file(
+            "packages/carriers/Client.php",
+            "<?php\nnamespace Acme\\Carriers;\nclass Client {\n    public function vn() { return config('carriers.express.vn'); }\n    public function my() { return config('carriers.express.my'); }\n    public function myV2() { return config('carriers.express.my_v2'); }\n}\n",
+        );
+        let project = crate::project::project_of("/project/artisan").unwrap();
+        let mut store = Store::default();
+        while !store.advance(&project, "/project", Duration::ZERO) {}
+        let lines = |key: &str| {
+            store
+                .config_usages("/project", key, "config/carriers.php")
+                .into_iter()
+                .map(|l| {
+                    (
+                        l.path.trim_start_matches("/project/").to_owned(),
+                        l.range.start.line,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines("carriers.express.vn"),
+            [("packages/carriers/Client.php".into(), 3)]
+        );
+        assert_eq!(
+            lines("carriers.express.my"),
+            [("packages/carriers/Client.php".into(), 4)]
+        );
+        assert_eq!(
+            lines("carriers.express.my_v2"),
+            [("packages/carriers/Client.php".into(), 5)]
         );
     }
 }
