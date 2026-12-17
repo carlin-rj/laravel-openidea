@@ -1365,6 +1365,9 @@ impl Laravel {
         if !self.usages_ready(root) {
             self.read_project(project, root, std::time::Duration::from_millis(20));
         }
+        let top = file.rsplit('.').next().unwrap_or(file.as_str());
+        self.store(root)
+            .ensure_vendor_config_usages(project, root, top);
         let mut found = self.store(root).config_usages(root, &full_key, &own);
         let prefix = format!("{full_key}.");
         for (used, range) in projectfiles::extract_config_usages(&own, &doc.text) {
@@ -4422,6 +4425,50 @@ Post::where('');
         assert_eq!(
             paths_and_lines(plugin.definition(&doc, at(carriers, "my_v2", 0))),
             [("packages/carriers/Client.php".to_owned(), 5)]
+        );
+    }
+
+    #[test]
+    fn published_package_config_lists_vendor_usages() {
+        let host = setup();
+        let config = "<?php\nreturn [\n    'webhook' => null,\n    'threshold' => 5,\n];\n";
+        host.add_file("config/n-plus-one-monitor.php", config);
+        host.add_file(
+            "vendor/acme/monitor/src/Config/n-plus-one-monitor.php",
+            "<?php\nreturn ['webhook' => null];\n",
+        );
+        host.add_file(
+            "vendor/acme/monitor/src/MonitorServiceProvider.php",
+            "<?php\nnamespace Acme\\Monitor;\nclass MonitorServiceProvider {\n    public function boot() {\n        config('n-plus-one-monitor.webhook');\n        config('n-plus-one-monitor.threshold', 3);\n    }\n}\n",
+        );
+        let mut plugin = Laravel::default();
+        let doc = doc("config/n-plus-one-monitor.php", config);
+        let paths_and_lines = |locs: Vec<Location>| -> Vec<(String, u32)> {
+            let mut pairs: Vec<_> = locs
+                .into_iter()
+                .map(|l| {
+                    (
+                        l.path.trim_start_matches("/project/").to_owned(),
+                        l.range.start.line,
+                    )
+                })
+                .collect();
+            pairs.sort();
+            pairs
+        };
+        assert_eq!(
+            paths_and_lines(plugin.definition(&doc, at(config, "'webhook'", 0))),
+            [(
+                "vendor/acme/monitor/src/MonitorServiceProvider.php".to_owned(),
+                4
+            )]
+        );
+        assert_eq!(
+            paths_and_lines(plugin.definition(&doc, at(config, "'threshold'", 0))),
+            [(
+                "vendor/acme/monitor/src/MonitorServiceProvider.php".to_owned(),
+                5
+            )]
         );
     }
 

@@ -6,11 +6,12 @@ use crate::refs::{self, Want};
 use crate::resources::{self, Scan};
 use crate::usages::{self, GLOBS};
 use openidea_plugin::{Location, Project, Range};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const LIMIT: u32 = 20_000;
+const VENDOR_CONFIG_FILE_LIMIT: u32 = 80;
 
 pub fn scanned(rel_path: &str) -> bool {
     rel_path.ends_with(".php")
@@ -29,8 +30,10 @@ pub fn scanned(rel_path: &str) -> bool {
 #[derive(Default)]
 pub struct Store {
     listed: bool,
+    roots_loaded: bool,
     pending: Vec<String>,
     extra_roots: Vec<String>,
+    vendor_config_done: BTreeSet<String>,
     usages: usages::Index,
     scans: BTreeMap<String, Scan>,
     file_symbols: BTreeMap<String, Vec<ProjectSymbol>>,
@@ -69,8 +72,8 @@ impl Store {
     }
 
     fn list(&mut self, project: &Project, root: &str) {
-        let composer = project.read_file("composer.json").unwrap_or_default();
-        self.extra_roots = usages::psr4_roots(&composer);
+        self.roots_loaded = false;
+        self.ensure_roots(project);
         let mut globs: Vec<String> = GLOBS.iter().map(|g| (*g).to_owned()).collect();
         for dir in &self.extra_roots {
             globs.push(format!("{dir}**/*.php"));
@@ -133,15 +136,19 @@ impl Store {
     }
 
     pub fn ensure_roots(&mut self, project: &Project) {
-        if self.listed || !self.extra_roots.is_empty() {
+        if self.roots_loaded {
             return;
         }
         let composer = project.read_file("composer.json").unwrap_or_default();
         self.extra_roots = usages::psr4_roots(&composer);
+        self.roots_loaded = true;
     }
 
     pub fn update(&mut self, project: &Project, root: &str, path: &str) {
         let rel_path = rel(root, path).replace('\\', "/");
+        if rel_path == "composer.json" {
+            self.roots_loaded = false;
+        }
         self.ensure_roots(project);
         if !self.tracks(&rel_path) {
             return;
@@ -149,6 +156,37 @@ impl Store {
         self.pending.retain(|p| *p != rel_path);
         let text = project.read_file(path).ok();
         self.put(&rel_path, text.as_deref());
+    }
+
+    /// Lazily index `config('name…')` usages inside the vendor package that publishes
+    /// `config/{name}.php`. Kept out of install-time indexing for WASM fuel budgets.
+    pub fn ensure_vendor_config_usages(&mut self, project: &Project, root: &str, name: &str) {
+        let name = name.rsplit('.').next().unwrap_or(name);
+        if name.is_empty() || !self.vendor_config_done.insert(name.to_owned()) {
+            return;
+        }
+        let mut read = 0u32;
+        for scan_root in usages::vendor_config_scan_roots(project, root, name) {
+            for path in find(
+                project,
+                root,
+                &format!("{scan_root}**/*.php"),
+                VENDOR_CONFIG_FILE_LIMIT,
+            ) {
+                if read >= VENDOR_CONFIG_FILE_LIMIT {
+                    return;
+                }
+                let rel_path = rel(root, &path).replace('\\', "/");
+                let Ok(text) = read_listed(project, &path) else {
+                    continue;
+                };
+                if !text.contains(name) {
+                    continue;
+                }
+                read += 1;
+                self.set_config_usages(&rel_path, &text);
+            }
+        }
     }
 
     pub fn files_using(&self, word: &str, except: &str) -> Vec<(String, u32)> {
@@ -320,6 +358,67 @@ mod tests {
         assert_eq!(
             lines("carriers.express.my_v2"),
             [("packages/carriers/Client.php".into(), 5)]
+        );
+    }
+
+    #[test]
+    fn indexes_config_usages_in_vendor_packages_that_publish_the_file() {
+        let host = MockHost::install();
+        host.add_file("artisan", "#!/usr/bin/env php\n");
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"}}"#,
+        );
+        host.add_file(
+            "config/n-plus-one-monitor.php",
+            "<?php\nreturn ['webhook' => null, 'threshold' => 5];\n",
+        );
+        host.add_file(
+            "vendor/acme/monitor/src/Config/n-plus-one-monitor.php",
+            "<?php\nreturn ['webhook' => null];\n",
+        );
+        host.add_file(
+            "vendor/acme/monitor/src/MonitorServiceProvider.php",
+            "<?php\nnamespace Acme\\Monitor;\nclass MonitorServiceProvider {\n    public function boot() {\n        config('n-plus-one-monitor.webhook');\n        config('n-plus-one-monitor.threshold', 3);\n    }\n}\n",
+        );
+        let project = crate::project::project_of("/project/artisan").unwrap();
+        let mut store = Store::default();
+        while !store.advance(&project, "/project", Duration::ZERO) {}
+        assert!(
+            store
+                .config_usages(
+                    "/project",
+                    "n-plus-one-monitor.webhook",
+                    "config/n-plus-one-monitor.php"
+                )
+                .is_empty()
+        );
+        store.ensure_vendor_config_usages(&project, "/project", "n-plus-one-monitor");
+        let lines = |key: &str| {
+            store
+                .config_usages("/project", key, "config/n-plus-one-monitor.php")
+                .into_iter()
+                .map(|l| {
+                    (
+                        l.path.trim_start_matches("/project/").to_owned(),
+                        l.range.start.line,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines("n-plus-one-monitor.webhook"),
+            [(
+                "vendor/acme/monitor/src/MonitorServiceProvider.php".into(),
+                4
+            )]
+        );
+        assert_eq!(
+            lines("n-plus-one-monitor.threshold"),
+            [(
+                "vendor/acme/monitor/src/MonitorServiceProvider.php".into(),
+                5
+            )]
         );
     }
 }

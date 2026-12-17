@@ -55,7 +55,7 @@ Values are never read from `.env`: the plugin shows `env('APP_KEY')`, not the ke
 
 Ctrl+click on a key in `config('…')` or `Config::…` opens its config file at the key's string. The file key (`config('app')`) opens the file at the top. When two files produce the same key, every location is listed.
 
-Ctrl+click on an array key inside `config/**/*.php` lists every `config('…')` and `Config::…` usage across PHP and Blade (including child keys when clicking a parent array key such as `'mail'` in `config/app.php`). The scan covers the usual Laravel folders and every extra PSR-4 directory listed in the project's `composer.json` autoload map, so keys used from a local package path are found too.
+Ctrl+click on an array key inside `config/**/*.php` lists every `config('…')` and `Config::…` usage across PHP and Blade (including child keys when clicking a parent array key such as `'mail'` in `config/app.php`). The scan covers the usual Laravel folders and every extra PSR-4 directory listed in the project's `composer.json` autoload map. When the key belongs to a published package config, the matching vendor package folder is also searched on demand — not during install-time indexing.
 
 ## Where else these keys are used
 

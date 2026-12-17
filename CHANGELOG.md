@@ -4,7 +4,7 @@ All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](h
 
 ## Unreleased
 
-- Ctrl+click on an array key in `config/**/*.php` lists every `config('…')` and `Config::…` usage in PHP and Blade, including child keys when clicking a parent array key. Usages under Composer PSR-4 directories outside `app/` (for example a local `packages/` or `yc/` tree) are included too.
+- Ctrl+click on an array key in `config/**/*.php` lists every `config('…')` and `Config::…` usage in PHP and Blade, including child keys when clicking a parent array key. Usages under Composer PSR-4 directories outside `app/` (for example a local `packages/` tree) and published package configs in `vendor/` (scanned on demand) are included too.
 
 ## 0.17.1
 

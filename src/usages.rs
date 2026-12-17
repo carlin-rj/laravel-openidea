@@ -46,6 +46,50 @@ pub fn psr4_roots(composer: &str) -> Vec<String> {
     roots
 }
 
+fn normalize_root(dir: &str) -> String {
+    let mut dir = dir.replace('\\', "/");
+    if !dir.is_empty() && !dir.ends_with('/') {
+        dir.push('/');
+    }
+    dir
+}
+
+/// Narrow scan roots for one published config basename (lazy, on Ctrl+click).
+/// Returns the folder containing the package's `config/` / `Config/` dir so
+/// install-time indexing never walks `vendor/`.
+pub fn vendor_config_scan_roots(
+    project: &openidea_plugin::Project,
+    root: &str,
+    name: &str,
+) -> Vec<String> {
+    use crate::project::{find, rel};
+
+    if name.is_empty() || name.contains(['/', '\\', '.']) {
+        return Vec::new();
+    }
+    let mut roots = Vec::new();
+    for glob in [
+        format!("vendor/**/config/{name}.php"),
+        format!("vendor/**/Config/{name}.php"),
+    ] {
+        for path in find(project, root, &glob, 20) {
+            let relative = rel(root, &path).replace('\\', "/");
+            if relative.contains("/laravel/framework/") || relative.contains("/stubs/") {
+                continue;
+            }
+            for marker in ["/Config/", "/config/"] {
+                if let Some(i) = relative.rfind(marker) {
+                    roots.push(normalize_root(&relative[..i + 1]));
+                    break;
+                }
+            }
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
 pub fn under_root(rel_path: &str, root: &str) -> bool {
     let rel_path = rel_path.replace('\\', "/");
     rel_path == root.trim_end_matches('/')
