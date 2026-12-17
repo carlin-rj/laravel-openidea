@@ -1339,7 +1339,7 @@ impl Laravel {
     }
 
     fn config_key_usages(
-        &self,
+        &mut self,
         project: &Project,
         root: &str,
         doc: &Document,
@@ -1361,8 +1361,37 @@ impl Laravel {
             let from = k.start - usize::from(quoted);
             from <= cursor && cursor <= k.end
         })?;
-        let found =
-            renames::config_usage_locations(project, root, doc, &format!("{file}.{}", key.path));
+        let full_key = format!("{file}.{}", key.path);
+        if !self.usages_ready(root) {
+            self.read_project(project, root, std::time::Duration::from_millis(20));
+        }
+        let mut found = self.store(root).config_usages(root, &full_key, &own);
+        let prefix = format!("{full_key}.");
+        for (used, range) in projectfiles::extract_config_usages(&own, &doc.text) {
+            if used == full_key || used.starts_with(&prefix) {
+                found.push(Location {
+                    path: doc.path.clone(),
+                    range,
+                });
+            }
+        }
+        found.sort_by(|a, b| {
+            (
+                &a.path,
+                a.range.start.line,
+                a.range.start.character,
+                a.range.end.line,
+                a.range.end.character,
+            )
+                .cmp(&(
+                    &b.path,
+                    b.range.start.line,
+                    b.range.start.character,
+                    b.range.end.line,
+                    b.range.end.character,
+                ))
+        });
+        found.dedup();
         (!found.is_empty()).then_some(found)
     }
 
