@@ -289,6 +289,36 @@ pub(crate) fn usage_locations(
     })
 }
 
+pub(crate) fn config_usage_locations(
+    project: &Project,
+    root: &str,
+    doc: &Document,
+    key: &str,
+) -> Vec<Location> {
+    let prefix = format!("{key}.");
+    locations_matching(project, root, doc, |text, blade| {
+        if !text.contains(key) {
+            return Vec::new();
+        }
+        let sc = scope(text);
+        php::args_in(text, blade)
+            .into_iter()
+            .flat_map(|a| {
+                refs::segments(&a, &sc)
+                    .into_iter()
+                    .filter_map(|seg| {
+                        (seg.want == Want::Kind(RefKind::Config)
+                            && a.value
+                                .get(seg.start..seg.end)
+                                .is_some_and(|v| v == key || v.starts_with(&prefix)))
+                        .then_some((a.start + seg.start, a.start + seg.end))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    })
+}
+
 pub(crate) fn locations_matching(
     project: &Project,
     root: &str,

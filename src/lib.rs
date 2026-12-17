@@ -1338,6 +1338,34 @@ impl Laravel {
         (!out.is_empty()).then_some(out)
     }
 
+    fn config_key_usages(
+        &self,
+        project: &Project,
+        root: &str,
+        doc: &Document,
+        cursor: usize,
+    ) -> Option<Vec<Location>> {
+        if is_blade(&doc.path) {
+            return None;
+        }
+        let own = project::rel(root, &doc.path).replace('\\', "/");
+        let file = keyrefs::config_file(&own)?;
+        let bytes = doc.text.as_bytes();
+        let keys = php::array_keys(&php::tokenize(&doc.text, 0, doc.text.len()));
+        let key = keys.into_iter().find(|k| {
+            let quoted = k
+                .start
+                .checked_sub(1)
+                .and_then(|i| bytes.get(i))
+                .is_some_and(|b| matches!(b, b'\'' | b'"'));
+            let from = k.start - usize::from(quoted);
+            from <= cursor && cursor <= k.end
+        })?;
+        let found =
+            renames::config_usage_locations(project, root, doc, &format!("{file}.{}", key.path));
+        (!found.is_empty()).then_some(found)
+    }
+
     fn relation_snippets(
         &mut self,
         project: &Project,
@@ -2722,6 +2750,9 @@ impl Providers for Laravel {
                 .filter(|e| e.detail.as_deref().and_then(dotenv::env_key) == Some(key))
                 .map(|e| e.location.clone())
                 .collect();
+        }
+        if let Some(found) = self.config_key_usages(&project, &root, doc, cursor) {
+            return found;
         }
         if !is_blade(&doc.path)
             && let Some(arg) = php::arg_at(&doc.text, false, cursor)
@@ -4259,6 +4290,70 @@ Post::where('');
                 ("resources/views/profile.blade.php".to_owned(), 0),
                 ("routes/api.php".to_owned(), 1),
             ]
+        );
+    }
+
+    #[test]
+    fn a_config_key_definition_lists_its_usages() {
+        let host = setup();
+        let app_config = "<?php\nreturn [\n    'name' => env('APP_NAME', 'Laravel'),\n    'mail' => [\n        'from' => 'noreply@example.test',\n    ],\n    'alias' => config('services.mail.driver'),\n];\n";
+        let services_mail = "<?php\nreturn [\n    'driver' => 'smtp',\n];\n";
+        host.add_file("config/app.php", app_config);
+        host.add_file("config/services/mail.php", services_mail);
+        host.add_file(
+            "app/Services/Mailer.php",
+            "<?php\nclass Mailer {\n    public function send() {\n        Config::get('app.name');\n        config('app.mail');\n        config('app.mail.from');\n        config('services.mail.driver');\n    }\n}\n",
+        );
+        host.add_file(
+            "resources/views/header.blade.php",
+            "<title>{{ config('app.name') }}</title>\n",
+        );
+
+        let mut plugin = Laravel::default();
+        let app_doc = doc("config/app.php", app_config);
+        let paths_and_lines = |locs: Vec<Location>| -> Vec<(String, u32)> {
+            let mut pairs: Vec<_> = locs
+                .into_iter()
+                .map(|l| {
+                    (
+                        l.path.trim_start_matches("/project/").to_owned(),
+                        l.range.start.line,
+                    )
+                })
+                .collect();
+            pairs.sort();
+            pairs
+        };
+
+        assert_eq!(
+            paths_and_lines(plugin.definition(&app_doc, at(app_config, "'name'", 0))),
+            [
+                ("app/Http/Controllers/UsersController.php".to_owned(), 5),
+                ("app/Services/Mailer.php".to_owned(), 3),
+                ("resources/views/header.blade.php".to_owned(), 0),
+            ]
+        );
+        assert_eq!(
+            paths_and_lines(plugin.definition(&app_doc, at(app_config, "mail", 1))),
+            [
+                ("app/Services/Mailer.php".to_owned(), 4),
+                ("app/Services/Mailer.php".to_owned(), 5),
+            ]
+        );
+
+        let mail_doc = doc("config/services/mail.php", services_mail);
+        assert_eq!(
+            paths_and_lines(plugin.definition(&mail_doc, at(services_mail, "driver", 2))),
+            [
+                ("app/Services/Mailer.php".to_owned(), 6),
+                ("config/app.php".to_owned(), 6),
+            ]
+        );
+
+        let forward = plugin.definition(&app_doc, at(app_config, "services.mail.driver", 3));
+        assert_eq!(
+            paths_and_lines(forward),
+            [("config/services/mail.php".to_owned(), 2)]
         );
     }
 
