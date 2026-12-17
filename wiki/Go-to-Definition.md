@@ -76,11 +76,12 @@ Click on the name after `<x-` or `<livewire:`.
 | --- | --- |
 | The name of a class, enum, interface or trait declaration, in a file under `app/` or `database/` | every place in the project that uses it — [Gutter usages](Gutter-Usages.md#ctrlclick-on-the-class-name) |
 | The method name of a scope (`scopePublished`, or a `#[Scope]` method) | every call of that scope — [Scopes](Scopes.md) |
+| A public controller method name in `app/Http/Controllers/` or `Modules/<Module>/Http/Controllers/` | every route action that points to it |
 | The ability in `Gate::define('…')` | every `Gate::allows()`/`denies()`/…, `authorize()`, `can()`/`cannot()`, `@can` and `can:` middleware that uses it — [Middleware, gates and policies](Middleware-Gates-and-Policies.md) |
 
 ### Route files
 
-In a file under `routes/`, Ctrl+click on a route's name (`->name('orders.show')`), on its URI (`'/orders/{order}'`), or on its action string opens the target controller class or method (`[OrderController::class, 'show']`, `'OrderController@show'`, `'Sub\OrderController@show'` under `Route::namespace(...)` or `Route::group(['namespace' => …])`, `['uses' => '…']`, `Route::controller(…)->group(…)`, `Route::resource('…', 'Controller')`, or `__invoke` for an invokable controller). On `'Controller@method'`, clicking before `@` opens the class declaration and clicking `@method` opens the method (walking parent controllers inside the project when inherited).
+In a file under `routes/` (or `Modules/<Module>/Routes/` when `nwidart/laravel-modules` is installed), Ctrl+click on a route's name (`->name('orders.show')`), on its URI (`'/orders/{order}'`), or on its action string opens the target controller class or method (`[OrderController::class, 'show']`, `'OrderController@show'`, `'Sub\OrderController@show'` under `Route::namespace(...)`, `Route::group(['namespace' => …])`, or a module's `RouteServiceProvider::$moduleNamespace`, `['uses' => '…']`, `Route::controller(…)->group(…)`, `Route::resource('…', 'Controller')`, or `__invoke` for an invokable controller). On `'Controller@method'`, clicking before `@` opens the class declaration and clicking `@method` opens the method (walking parent controllers inside the project when inherited).
 
 ### Cache keys
 

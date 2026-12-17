@@ -217,6 +217,8 @@ fn join_namespace(base: &str, add: &str) -> String {
     }
 }
 
+pub const APP_CONTROLLERS: &str = "App\\Http\\Controllers";
+
 fn resolve_string_fqn(raw: &str, active_ns: &str) -> (String, String) {
     let trimmed = raw.trim();
     let fqn = if let Some(abs) = trimmed.strip_prefix('\\') {
@@ -225,14 +227,8 @@ fn resolve_string_fqn(raw: &str, active_ns: &str) -> (String, String) {
         let combined = join_namespace(active_ns, trimmed);
         if let Some(abs) = combined.strip_prefix('\\') {
             abs.to_owned()
-        } else if combined.starts_with("App\\Http\\Controllers\\")
-            || combined == "App\\Http\\Controllers"
-        {
-            combined
-        } else if combined.is_empty() {
-            "App\\Http\\Controllers".to_owned()
         } else {
-            format!("App\\Http\\Controllers\\{combined}")
+            combined
         }
     };
     let short = fqn.rsplit('\\').next().unwrap_or(&fqn).to_owned();
@@ -377,6 +373,11 @@ fn emit(done: Chain, prefix: &str, uri_prefix: &str, out: &mut Vec<Route>) {
 }
 
 pub fn parse(text: &str) -> Vec<Route> {
+    parse_with_root(text, APP_CONTROLLERS)
+}
+
+pub fn parse_with_root(text: &str, root_ns: &str) -> Vec<Route> {
+    let root_ns = root_ns.trim_end_matches('\\');
     let (file_ns, imports) = indexer::imports(text);
     let tokens = tokenize(text, 0, text.len());
     let mut frames: Vec<Frame> = Vec::new();
@@ -398,7 +399,7 @@ pub fn parse(text: &str) -> Vec<Route> {
         let ns = frames
             .iter()
             .filter_map(|f| f.namespace.as_deref())
-            .fold(String::new(), |acc, p| join_namespace(&acc, p));
+            .fold(root_ns.to_owned(), |acc, p| join_namespace(&acc, p));
         match extra {
             Some(add) => join_namespace(&ns, add),
             None => ns,
