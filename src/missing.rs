@@ -165,7 +165,10 @@ pub fn missing_methods(
         let Some((short, method)) = &route.action else {
             continue;
         };
-        let fqn = class_fqn(text, short);
+        let fqn = route
+            .class_fqn
+            .clone()
+            .unwrap_or_else(|| class_fqn(text, short));
         let Some(path) = path_of(&fqn) else { continue };
         let Methods::Known(known) = creates::class_methods(&fqn, &reader, 0) else {
             continue;
@@ -179,6 +182,15 @@ pub fn missing_methods(
             .is_some_and(|d| d.starts_with("resource "));
         let (start, end) = if resource {
             (route.start, route.end)
+        } else if let Some((s, e)) = route.action_span {
+            if method != "__invoke"
+                && let Some(raw) = text.get(s..e)
+                && let Some(at) = raw.find('@')
+            {
+                (s + at + 1, e)
+            } else {
+                (s, e)
+            }
         } else {
             let after = route.uri.map_or(route.start, |(_, e)| e);
             let (_, stop) = statement_span(text, after);
@@ -596,6 +608,31 @@ mod tests {
             ]
         );
         assert_eq!(found[1].path, "app/Http/Controllers/PhotoController.php");
+    }
+
+    #[test]
+    fn finds_missing_methods_for_namespaced_string_actions() {
+        let routes = "<?php\nRoute::namespace('Admin')->group(function () {\n    Route::get('/photos', 'PhotoController@archive');\n});\n";
+        let files = std::collections::BTreeMap::from([(
+            "app/Http/Controllers/Admin/PhotoController.php",
+            "<?php\nnamespace App\\Http\\Controllers\\Admin;\nclass PhotoController\n{\n    public function index() {}\n}\n",
+        )]);
+        let read = |p: &str| files.get(p).map(|t| (*t).to_owned());
+        let psr4 = vec![("App\\".to_owned(), "app/".to_owned())];
+        let found = missing_methods(routes, &psr4, &read);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (
+                &routes[found[0].start..found[0].end],
+                found[0].path.as_str(),
+                message(&found[0]).as_str()
+            ),
+            (
+                "archive",
+                "app/Http/Controllers/Admin/PhotoController.php",
+                "Method PhotoController::archive() not found"
+            )
+        );
     }
 
     #[test]
