@@ -82,6 +82,10 @@ Click on the name after `<x-` or `<livewire:`.
 
 In a file under `routes/`, Ctrl+click on a route's name (`->name('orders.show')`) or on its URI (`'/orders/{order}'`) opens the controller method the route points to (`[OrderController::class, 'show']`, or `__invoke` for an invokable controller).
 
+### Container-resolved method calls
+
+Ctrl+click on a method call resolved through the service container (`app(OrderService::class)->process()`, `resolve(OrderService::class)->process()`, `App::make(OrderService::class)->process()`, `app()->make(...)`, or a local variable `$service = app(OrderService::class); $service->process()`) opens that method on the resolved class, interface, trait, or parent class.
+
 ### Cache keys
 
 Ctrl+click on the key of `Cache::get('…')`, `Cache::put()`, `has`, `missing`, `pull`, `set`, `add`, `forever`, `forget`, `remember`, `rememberForever`, `sear`, `increment`, `decrement`, `flexible`, `delete`, of `cache('…')`, or of the same methods on `cache()->`, opens the hub's Cache section in an editor tab, searched for that key and with its value and expiry expanded. See [Cache](Hub-Cache.md).

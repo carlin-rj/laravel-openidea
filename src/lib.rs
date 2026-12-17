@@ -6,6 +6,7 @@ mod checks;
 mod closures;
 mod completions;
 mod configfiles;
+mod container;
 mod creates;
 mod devtools;
 mod directives;
@@ -2754,6 +2755,11 @@ impl Providers for Laravel {
         }
         if let Some(found) = self.declaration_usages(&project, &root, doc, cursor) {
             return found;
+        }
+        if !is_blade(&doc.path)
+            && let Some(found) = container::definition(&project, &root, &doc.text, cursor)
+        {
+            return vec![found];
         }
         if !is_blade(&doc.path)
             && let Some(found) = self.factory_definition(&project, &root, doc, cursor)
@@ -6219,5 +6225,24 @@ return [
                 .iter()
                 .any(|w| w.contains("orders.missing"))
         );
+    }
+
+    #[test]
+    fn definition_jumps_from_container_resolved_method_call() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Services/OrderService.php",
+            "<?php\nnamespace App\\Services;\nclass OrderService\n{\n    public function fulfill(string $sn): void {}\n}\n",
+        );
+        let caller = "<?php\nnamespace App\\Http\\Controllers;\nuse App\\Services\\OrderService;\nclass OrderController\n{\n    public function store()\n    {\n        return app(OrderService::class)->fulfill('A1');\n    }\n}\n";
+        let d = doc("app/Http/Controllers/OrderController.php", caller);
+        let found = Laravel::default().definition(&d, at(caller, "fulfill", 2));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, "/project/app/Services/OrderService.php");
+        assert_eq!(found[0].range.start.line, 4);
     }
 }
