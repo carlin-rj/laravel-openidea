@@ -1,6 +1,7 @@
 use crate::casts;
 use crate::eloquent;
 use crate::indexer;
+use crate::objects;
 use crate::php::{Kind, Token, tokenize};
 use crate::project::{self, Lines};
 use openidea_plugin::{Location, Project};
@@ -292,6 +293,90 @@ fn resolve_with_imports(
         return Some(indexer::resolve(&own, ns, imports));
     }
     Some(indexer::resolve(raw_class, ns, imports))
+}
+
+/// Resolve public members (instance methods, properties, enum cases) for completion
+/// right after `->` / `?->` on a container-resolved expression or local variable:
+/// `app(Foo::class)->`, `resolve(Foo::class)->`, `App::make(Foo::class)->`,
+/// `app()->make(Foo::class)->`, `$this->app->make(Foo::class)->`, or `$svc = app(Foo::class); $svc->`.
+pub fn members_at(
+    project: &Project,
+    text: &str,
+    cursor: usize,
+) -> Option<(objects::Members, usize)> {
+    if cursor > text.len() || !text.is_char_boundary(cursor) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut prefix_start = cursor;
+    while prefix_start > 0
+        && (bytes[prefix_start - 1].is_ascii_alphanumeric() || bytes[prefix_start - 1] == b'_')
+    {
+        prefix_start -= 1;
+    }
+    let arrow_start = arrow_before(text, prefix_start)?;
+    let raw_class = receiver_class(text, arrow_start)?;
+    let fqn = resolve_class_fqn(text, &raw_class)?;
+
+    let project_map = project_psr4(project);
+    let mut vendor_map: Option<Vec<(String, String)>> = None;
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    let mut combined: Option<objects::Members> = None;
+    queue.push_back(fqn);
+
+    while let Some(cur_fqn) = queue.pop_front() {
+        let clean = cur_fqn.trim_start_matches('\\').to_owned();
+        if visited.len() >= MAX_TYPE_HOPS || !visited.insert(clean.clone()) {
+            continue;
+        }
+        let Some((_, src)) = read_class_file(project, &project_map, &mut vendor_map, &clean) else {
+            continue;
+        };
+        if let Some(members) = objects::read(&src) {
+            match &mut combined {
+                None => combined = Some(members),
+                Some(acc) => {
+                    for method in members.methods {
+                        if !acc
+                            .methods
+                            .iter()
+                            .any(|(n, _, _)| n.eq_ignore_ascii_case(&method.0))
+                        {
+                            acc.methods.push(method);
+                        }
+                    }
+                    for prop in members.properties {
+                        if !acc.properties.iter().any(|(n, _)| n == &prop.0) {
+                            acc.properties.push(prop);
+                        }
+                    }
+                }
+            }
+        }
+        let parsed = parse_type(&src);
+        let (ns, imports) = indexer::imports(&src);
+        let ns = if ns.is_empty() {
+            clean
+                .rsplit_once('\\')
+                .map(|(n, _)| n.to_owned())
+                .unwrap_or_default()
+        } else {
+            ns
+        };
+        for trait_name in parsed.traits {
+            queue.push_back(indexer::resolve(&trait_name, &ns, &imports));
+        }
+        for parent in parsed.parents {
+            queue.push_back(indexer::resolve(&parent, &ns, &imports));
+        }
+    }
+
+    let combined = combined?;
+    let has_items = combined.kind == "enum"
+        || !combined.properties.is_empty()
+        || combined.methods.iter().any(|(_, _, is_static)| !is_static);
+    has_items.then_some((combined, prefix_start))
 }
 
 /// Resolve Go to Definition for method calls on container-resolved classes:
@@ -1098,5 +1183,82 @@ class OrderController
                 ("App\\Services\\OrderService".into(), "fromClosure".into()),
             ]
         );
+    }
+
+    #[test]
+    fn completes_members_with_inheritance_traits_and_ignores_strings() {
+        let host = MockHost::install();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"nwidart/laravel-modules":"^10.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Services/OrderService.php",
+            "<?php\nnamespace App\\Services;\nclass OrderService\n{\n    public string $channel = 'web';\n    public function __construct(public readonly int $retries = 1) {}\n    public function fulfill(string $sn): void {}\n    public static function helper(): void {}\n    protected function internal(): void {}\n    private function secret(): void {}\n}\n",
+        );
+        host.add_file(
+            "app/Contracts/Mailer.php",
+            "<?php\nnamespace App\\Contracts;\ninterface Mailer\n{\n    public function deliver(string $to): void;\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Services/BaseBilling.php",
+            "<?php\nnamespace Modules\\Billing\\Services;\nuse Modules\\Billing\\Traits\\Auditable;\nabstract class BaseBilling\n{\n    use Auditable;\n    public function charge(int $amount): void {}\n    public function summary(): string { return 'base'; }\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Traits/Auditable.php",
+            "<?php\nnamespace Modules\\Billing\\Traits;\ntrait Auditable\n{\n    public function writeAudit(string $event): void {}\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Services/InvoiceService.php",
+            "<?php\nnamespace Modules\\Billing\\Services;\nclass InvoiceService extends BaseBilling\n{\n    public function summary(): string { return 'child'; }\n}\n",
+        );
+        let p = project();
+
+        let direct = "<?php\nuse App\\Services\\OrderService;\napp(OrderService::class)->";
+        let (m, start) = members_at(&p, direct, direct.len()).expect("direct members");
+        assert_eq!(start, direct.len());
+        assert_eq!(
+            m.properties
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>(),
+            ["channel", "retries"]
+        );
+        let instance_methods: Vec<&str> = m
+            .methods
+            .iter()
+            .filter(|(_, _, s)| !s)
+            .map(|(n, _, _)| n.as_str())
+            .collect();
+        assert_eq!(instance_methods, ["fulfill"]);
+
+        let prefix = "<?php\nuse App\\Services\\OrderService;\napp(OrderService::class)->ful";
+        let (_, start) = members_at(&p, prefix, prefix.len()).expect("prefix members");
+        assert_eq!(&prefix[start..], "ful");
+
+        let nullable = "<?php\nuse App\\Services\\OrderService;\napp(OrderService::class)?->";
+        assert!(members_at(&p, nullable, nullable.len()).is_some());
+
+        let via_resolve = "<?php\nuse App\\Contracts\\Mailer;\nresolve(Mailer::class)->";
+        let (m, _) = members_at(&p, via_resolve, via_resolve.len()).expect("resolve interface");
+        assert_eq!(
+            m.methods
+                .iter()
+                .map(|(n, _, _)| n.as_str())
+                .collect::<Vec<_>>(),
+            ["deliver"]
+        );
+
+        let via_facade = "<?php\nuse App\\Services\\OrderService;\nuse Illuminate\\Support\\Facades\\App;\nApp::make(OrderService::class)->";
+        assert!(members_at(&p, via_facade, via_facade.len()).is_some());
+
+        let inherited = "<?php\nuse Modules\\Billing\\Services\\InvoiceService;\n$svc = app(InvoiceService::class);\n$svc->";
+        let (m, _) = members_at(&p, inherited, inherited.len()).expect("module inheritance");
+        let names: Vec<&str> = m.methods.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(names, ["summary", "charge", "writeAudit"]);
+        assert_eq!(m.methods[0].1, "(): string");
+
+        let in_string = "<?php\n'app(OrderService::class)->'";
+        assert!(members_at(&p, in_string, in_string.len() - 1).is_none());
     }
 }

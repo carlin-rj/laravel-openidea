@@ -2918,13 +2918,27 @@ impl Providers for Laravel {
         at: Position,
         _trigger: Option<&str>,
     ) -> Vec<CompletionItem> {
-        let Some((project, root)) = self.laravel_project(&doc.path) else {
+        let Some((project, root)) = self.laravel_project_fast(&doc.path) else {
             return Vec::new();
         };
-        self.unreported_changes(&project, &root);
         let Some(cursor) = offset(&doc.text, at) else {
             return Vec::new();
         };
+        let blade = is_blade(&doc.path);
+        if php::open_arg_at(&doc.text, blade, cursor).is_none()
+            && let Some((members, start)) = container::members_at(&project, &doc.text, cursor)
+        {
+            let replace = Range::new(position(&doc.text, start), at);
+            let out = object_items(&members, &doc.text[start..cursor], replace);
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        if !self.cache.has_framework(&root) {
+            let _task = host::begin_task("Indexing the Laravel project", false);
+            self.warm_up(&project, &root, COLD_BUDGET);
+        }
+        self.unreported_changes(&project, &root);
         if is_env_file(&doc.path) {
             return self.env_completion(&project, &root, doc, cursor, at);
         }
@@ -2953,7 +2967,6 @@ impl Providers for Laravel {
                 );
             }
         }
-        let blade = is_blade(&doc.path);
         if !blade
             && doc.path.ends_with(".php")
             && let Some(start) = namespaces::typed_at(&doc.text, cursor)
@@ -7152,5 +7165,73 @@ return [
                 .iter()
                 .any(|a| a.key == audit_trait_key)
         );
+    }
+
+    #[test]
+    fn completion_suggests_container_resolved_methods_and_properties() {
+        use openidea_plugin::providers::CompletionKind;
+
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^10.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Services/OrderService.php",
+            "<?php\nnamespace App\\Services;\nclass OrderService\n{\n    public string $channel = 'web';\n    public function fulfill(string $sn): void {}\n    public function cancel(int $id): bool { return true; }\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Services/BaseBilling.php",
+            "<?php\nnamespace Modules\\Billing\\Services;\nuse Modules\\Billing\\Traits\\Auditable;\nabstract class BaseBilling\n{\n    use Auditable;\n    public function charge(int $amount): void {}\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Traits/Auditable.php",
+            "<?php\nnamespace Modules\\Billing\\Traits;\ntrait Auditable\n{\n    public function writeAudit(): void {}\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Services/InvoiceService.php",
+            "<?php\nnamespace Modules\\Billing\\Services;\nclass InvoiceService extends BaseBilling {}\n",
+        );
+
+        let mut plugin = Laravel::default();
+
+        let direct = "<?php\nuse App\\Services\\OrderService;\napp(OrderService::class)->";
+        let items = plugin.completion(
+            &doc("app/Http/Controllers/OrderController.php", direct),
+            position(direct, direct.len()),
+            Some(">"),
+        );
+        let fulfill = items
+            .iter()
+            .find(|i| i.label == "fulfill")
+            .expect("fulfill method");
+        assert_eq!(fulfill.kind, Some(CompletionKind::Method));
+        assert_eq!(fulfill.insert_text, "fulfill($0)");
+        assert_eq!(fulfill.detail.as_deref(), Some("(string $sn): void"));
+        assert!(items.iter().any(|i| i.label == "channel"));
+        assert!(items.iter().any(|i| i.label == "cancel"));
+
+        let filtered = "<?php\nuse App\\Services\\OrderService;\napp(OrderService::class)->ful";
+        let at_pos = position(filtered, filtered.len());
+        let items = plugin.completion(
+            &doc("app/Http/Controllers/OrderController.php", filtered),
+            at_pos,
+            None,
+        );
+        assert_eq!(labels(&items), ["fulfill"]);
+        assert_eq!(
+            items[0].replace,
+            Some(Range::new(position(filtered, filtered.len() - 3), at_pos))
+        );
+
+        let var_src = "<?php\nuse Modules\\Billing\\Services\\InvoiceService;\n$svc = app(InvoiceService::class);\n$svc->";
+        let items = plugin.completion(
+            &doc("app/Http/Controllers/OrderController.php", var_src),
+            position(var_src, var_src.len()),
+            Some(">"),
+        );
+        let names = labels(&items);
+        assert!(names.contains(&"charge"));
+        assert!(names.contains(&"writeAudit"));
     }
 }
