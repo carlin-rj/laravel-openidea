@@ -335,7 +335,9 @@ mod tests {
         assert!(!is_route_or_controller_path(
             "Modules/Billing/Services/InvoiceService.php"
         ));
-        assert!(is_module_path("Modules/Billing/Services/InvoiceService.php"));
+        assert!(is_module_path(
+            "Modules/Billing/Services/InvoiceService.php"
+        ));
         assert!(!is_module_path("routes/api.php"));
     }
 
