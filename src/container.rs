@@ -295,42 +295,45 @@ fn resolve_with_imports(
     Some(indexer::resolve(raw_class, ns, imports))
 }
 
-/// Resolve public members (instance methods, properties, enum cases) for completion
-/// right after `->` / `?->` on a container-resolved expression or local variable:
-/// `app(Foo::class)->`, `resolve(Foo::class)->`, `App::make(Foo::class)->`,
-/// `app()->make(Foo::class)->`, `$this->app->make(Foo::class)->`, or `$svc = app(Foo::class); $svc->`.
-pub fn members_at(
-    project: &Project,
-    text: &str,
-    cursor: usize,
-) -> Option<(objects::Members, usize)> {
-    if cursor > text.len() || !text.is_char_boundary(cursor) {
-        return None;
-    }
-    let bytes = text.as_bytes();
-    let mut prefix_start = cursor;
-    while prefix_start > 0
-        && (bytes[prefix_start - 1].is_ascii_alphanumeric() || bytes[prefix_start - 1] == b'_')
-    {
-        prefix_start -= 1;
-    }
-    let arrow_start = arrow_before(text, prefix_start)?;
-    let raw_class = receiver_class(text, arrow_start)?;
-    let fqn = resolve_class_fqn(text, &raw_class)?;
+fn is_eloquent_base(fqn: &str) -> bool {
+    matches!(
+        fqn.trim_start_matches('\\'),
+        "Illuminate\\Database\\Eloquent\\Model"
+            | "Illuminate\\Foundation\\Auth\\User"
+            | "Illuminate\\Database\\Eloquent\\Relations\\Pivot"
+            | "Illuminate\\Database\\Eloquent\\Relations\\MorphPivot"
+    )
+}
 
+/// Collect public instance methods and properties from `fqn` and its traits/parents.
+/// When `stop_at_eloquent_base` is `true`, only project PSR-4 files are read and vendor
+/// Eloquent base classes are skipped so models contribute only project-defined members.
+pub(crate) fn collect_members(
+    project: &Project,
+    fqn: &str,
+    stop_at_eloquent_base: bool,
+) -> Option<objects::Members> {
     let project_map = project_psr4(project);
     let mut vendor_map: Option<Vec<(String, String)>> = None;
     let mut queue = VecDeque::new();
     let mut visited = BTreeSet::new();
     let mut combined: Option<objects::Members> = None;
-    queue.push_back(fqn);
+    queue.push_back(fqn.to_owned());
 
     while let Some(cur_fqn) = queue.pop_front() {
         let clean = cur_fqn.trim_start_matches('\\').to_owned();
+        if stop_at_eloquent_base && is_eloquent_base(&clean) {
+            continue;
+        }
         if visited.len() >= MAX_TYPE_HOPS || !visited.insert(clean.clone()) {
             continue;
         }
-        let Some((_, src)) = read_class_file(project, &project_map, &mut vendor_map, &clean) else {
+        let found = if stop_at_eloquent_base {
+            casts::file_of(project, &project_map, &clean)
+        } else {
+            read_class_file(project, &project_map, &mut vendor_map, &clean)
+        };
+        let Some((_, src)) = found else {
             continue;
         };
         if let Some(members) = objects::read(&src) {
@@ -372,7 +375,229 @@ pub fn members_at(
         }
     }
 
-    let combined = combined?;
+    combined
+}
+
+fn property_span(text: &str, name: &str) -> Option<(usize, usize)> {
+    let tokens = tokenize(text, 0, text.len());
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i].kind {
+            Kind::Open('{') => {
+                depth += 1;
+            }
+            Kind::Close('}') => {
+                depth = depth.saturating_sub(1);
+            }
+            Kind::Ident(w) if depth == 1 && w.eq_ignore_ascii_case("function") => {
+                if ident(&tokens, i + 1).is_some_and(|n| n == "__construct")
+                    && let Some(open) = tokens
+                        .iter()
+                        .skip(i + 2)
+                        .position(|t| t.kind == Kind::Open('('))
+                {
+                    let open = i + 2 + open;
+                    let close = matching_close(&tokens, open);
+                    let mut p = open + 1;
+                    while p < close {
+                        if ident(&tokens, p).is_some_and(|m| m.eq_ignore_ascii_case("public")) {
+                            let mut q = p + 1;
+                            while q < close {
+                                if let Kind::Var(v) = &tokens[q].kind {
+                                    if v == name {
+                                        let start = tokens[q].start + 1;
+                                        return Some((start, tokens[q].end));
+                                    }
+                                    break;
+                                }
+                                q += 1;
+                            }
+                        }
+                        p += 1;
+                    }
+                    i = close;
+                }
+            }
+            Kind::Ident(w) if depth == 1 && w.eq_ignore_ascii_case("public") => {
+                let mut j = i + 1;
+                while let Some(word) = ident(&tokens, j) {
+                    if matches!(word, "function" | "const" | "static") {
+                        break;
+                    }
+                    j += 1;
+                }
+                if ident(&tokens, i + 1) != Some("function")
+                    && let Some(Kind::Var(v)) = tokens.get(j).map(|t| &t.kind)
+                    && v == name
+                {
+                    let start = tokens[j].start + 1;
+                    return Some((start, tokens[j].end));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Find a method, public/promoted property, `@property` PHPDoc entry, or `$fillable`
+/// field declaration by walking `fqn` and its traits/parents.
+pub(crate) fn find_member_in_fqn(
+    project: &Project,
+    root: &str,
+    fqn: &str,
+    member: &str,
+    stop_at_eloquent_base: bool,
+) -> Option<Location> {
+    let project_map = project_psr4(project);
+    let mut vendor_map: Option<Vec<(String, String)>> = None;
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    queue.push_back(fqn.to_owned());
+
+    while let Some(cur_fqn) = queue.pop_front() {
+        let clean = cur_fqn.trim_start_matches('\\').to_owned();
+        if stop_at_eloquent_base && is_eloquent_base(&clean) {
+            continue;
+        }
+        if visited.len() >= MAX_TYPE_HOPS || !visited.insert(clean.clone()) {
+            continue;
+        }
+        let found = if stop_at_eloquent_base {
+            casts::file_of(project, &project_map, &clean)
+        } else {
+            read_class_file(project, &project_map, &mut vendor_map, &clean)
+        };
+        let Some((rel_path, src)) = found else {
+            continue;
+        };
+        let parsed = parse_type(&src);
+        let span = parsed
+            .method_span(member)
+            .or_else(|| property_span(&src, member))
+            .or_else(|| {
+                eloquent::phpdoc_properties(&src)
+                    .into_iter()
+                    .find(|(n, _, _)| n == member)
+                    .map(|(n, _, off)| (off, off + n.len()))
+            })
+            .or_else(|| {
+                eloquent::fillable_fields(&src)
+                    .into_iter()
+                    .find(|(n, _)| n == member)
+                    .map(|(n, off)| (off, off + n.len()))
+            });
+        if let Some((m_start, m_end)) = span {
+            let lines = Lines::new(&src);
+            return Some(Location {
+                path: project::join(root, &rel_path),
+                range: lines.range(&src, m_start, m_end),
+            });
+        }
+        let (ns, imports) = indexer::imports(&src);
+        let ns = if ns.is_empty() {
+            clean
+                .rsplit_once('\\')
+                .map(|(n, _)| n.to_owned())
+                .unwrap_or_default()
+        } else {
+            ns
+        };
+        for trait_name in parsed.traits {
+            queue.push_back(indexer::resolve(&trait_name, &ns, &imports));
+        }
+        for parent in parsed.parents {
+            queue.push_back(indexer::resolve(&parent, &ns, &imports));
+        }
+    }
+    None
+}
+
+/// Resolve a class name referenced in `caller_text` via Composer PSR-4 and confirm
+/// it inherits from an Eloquent model base (walking up to 8 project-local hops).
+/// Returns `(fqn, rel_path, source)`.
+pub(crate) fn resolve_project_model(
+    project: &Project,
+    caller_text: &str,
+    class_name: &str,
+) -> Option<(String, String, String)> {
+    let fqn = resolve_class_fqn(caller_text, class_name)?;
+    let project_map = project_psr4(project);
+    let (rel_path, src) = casts::file_of(project, &project_map, &fqn)?;
+
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    queue.push_back((fqn.clone(), src.clone()));
+    let mut is_eloquent = false;
+    while let Some((cur_fqn, cur_src)) = queue.pop_front() {
+        let clean = cur_fqn.trim_start_matches('\\').to_owned();
+        if visited.len() >= 8 || !visited.insert(clean.clone()) {
+            continue;
+        }
+        if crate::index::parse_class(&cur_src).is_some_and(|c| crate::index::is_model(&c)) {
+            is_eloquent = true;
+            break;
+        }
+        let parsed = parse_type(&cur_src);
+        let (ns, imports) = indexer::imports(&cur_src);
+        let ns = if ns.is_empty() {
+            clean
+                .rsplit_once('\\')
+                .map(|(n, _)| n.to_owned())
+                .unwrap_or_default()
+        } else {
+            ns
+        };
+        for parent in parsed.parents {
+            let parent_fqn = indexer::resolve(&parent, &ns, &imports);
+            let short = parent_fqn.rsplit('\\').next().unwrap_or(&parent_fqn);
+            if is_eloquent_base(&parent_fqn)
+                || matches!(
+                    short,
+                    "Model" | "Authenticatable" | "Pivot" | "MorphPivot" | "User"
+                )
+                || short.ends_with("Model")
+            {
+                is_eloquent = true;
+                break;
+            }
+            if let Some((_, p_src)) = casts::file_of(project, &project_map, &parent_fqn) {
+                queue.push_back((parent_fqn, p_src));
+            }
+        }
+        if is_eloquent {
+            break;
+        }
+    }
+    is_eloquent.then_some((fqn, rel_path, src))
+}
+
+/// Resolve public members (instance methods, properties, enum cases) for completion
+/// right after `->` / `?->` on a container-resolved expression or local variable:
+/// `app(Foo::class)->`, `resolve(Foo::class)->`, `App::make(Foo::class)->`,
+/// `app()->make(Foo::class)->`, `$this->app->make(Foo::class)->`, or `$svc = app(Foo::class); $svc->`.
+pub fn members_at(
+    project: &Project,
+    text: &str,
+    cursor: usize,
+) -> Option<(objects::Members, usize)> {
+    if cursor > text.len() || !text.is_char_boundary(cursor) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut prefix_start = cursor;
+    while prefix_start > 0
+        && (bytes[prefix_start - 1].is_ascii_alphanumeric() || bytes[prefix_start - 1] == b'_')
+    {
+        prefix_start -= 1;
+    }
+    let arrow_start = arrow_before(text, prefix_start)?;
+    let raw_class = receiver_class(text, arrow_start)?;
+    let fqn = resolve_class_fqn(text, &raw_class)?;
+
+    let combined = collect_members(project, &fqn, false)?;
     let has_items = combined.kind == "enum"
         || !combined.properties.is_empty()
         || combined.methods.iter().any(|(_, _, is_static)| !is_static);

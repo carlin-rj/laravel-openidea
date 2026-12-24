@@ -59,6 +59,9 @@ pub enum Origin {
         name: String,
         many: bool,
     },
+    Query {
+        name: String,
+    },
     Chain {
         base: Base,
         path: Vec<String>,
@@ -220,17 +223,146 @@ fn open_paren(text: &str, close_end: usize) -> Option<usize> {
 }
 
 fn scope_start(text: &str, cursor: usize) -> usize {
-    let before = &text[..cursor];
-    let mut i = before.len();
-    while let Some(found) = before[..i].rfind("function") {
-        let ok_before = found == 0 || !is_word(before[..found].chars().next_back().unwrap_or(' '));
-        let ok_after = !before[found + 8..].chars().next().is_some_and(is_word);
-        if ok_before && ok_after {
-            return found;
+    let tokens = tokenize(text, 0, cursor);
+    let mut depth = 0i32;
+    let mut min_depth = 0i32;
+    for i in (0..tokens.len()).rev() {
+        match &tokens[i].kind {
+            Kind::Close('{') => depth += 1,
+            Kind::Open('{') => {
+                depth -= 1;
+                if depth < min_depth {
+                    min_depth = depth;
+                    if let Some(prev) = i.checked_sub(1)
+                        && let Some(fn_idx) = named_function_header(&tokens, prev)
+                    {
+                        return tokens[fn_idx].start;
+                    }
+                }
+            }
+            _ => {}
         }
-        i = found;
     }
     0
+}
+
+fn named_function_header(tokens: &[Token], before_brace: usize) -> Option<usize> {
+    let mut i = before_brace;
+    let mut steps = 0usize;
+    while steps < 40 {
+        match &tokens[i].kind {
+            Kind::Ident(w) if w.eq_ignore_ascii_case("function") => {
+                return ident(tokens, i + 1).is_some().then_some(i);
+            }
+            Kind::Close(')') => {
+                let mut depth = 0usize;
+                let mut j = i;
+                loop {
+                    match tokens[j].kind {
+                        Kind::Close(')') => depth += 1,
+                        Kind::Open('(') => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                i = j;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if j == 0 {
+                        return None;
+                    }
+                    j -= 1;
+                }
+            }
+            Kind::Semicolon | Kind::Open('{') | Kind::Close('}') => return None,
+            _ => {}
+        }
+        if i == 0 {
+            return None;
+        }
+        i -= 1;
+        steps += 1;
+    }
+    None
+}
+
+fn trim_expr(text: &str, tokens: &[Token], mut from: usize, mut end: usize) -> (usize, usize) {
+    let mut depth = 0i32;
+    for (k, tok) in tokens.iter().enumerate().take(end).skip(from) {
+        match tok.kind {
+            Kind::Open(_) => depth += 1,
+            Kind::Close(_) => depth -= 1,
+            Kind::Other
+                if depth == 0
+                    && text
+                        .get(tok.start..tok.end)
+                        .is_some_and(|s| s.starts_with('?')) =>
+            {
+                end = k;
+                break;
+            }
+            _ => {}
+        }
+    }
+    while end > from + 1 && tokens[from].kind == Kind::Open('(') {
+        let mut d = 0i32;
+        let mut matched = None;
+        for (k, tok) in tokens.iter().enumerate().take(end).skip(from) {
+            match tok.kind {
+                Kind::Open('(') => d += 1,
+                Kind::Close(')') => {
+                    d -= 1;
+                    if d == 0 {
+                        matched = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if matched == Some(end - 1) {
+            from += 1;
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    (from, end)
+}
+
+fn enclosing_open_paren(tokens: &[Token], before: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for i in (0..before).rev() {
+        match tokens[i].kind {
+            Kind::Close(')') => depth += 1,
+            Kind::Open('(') => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn matching_close(tokens: &[Token], open: usize, end: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (k, tok) in tokens.iter().enumerate().take(end).skip(open) {
+        match tok.kind {
+            Kind::Open('(') => depth += 1,
+            Kind::Close(')') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn ident(tokens: &[Token], i: usize) -> Option<&str> {
@@ -248,7 +380,13 @@ fn short(name: &str) -> String {
         .to_owned()
 }
 
-fn chain_from(tokens: &[Token], mut i: usize, end: usize) -> Option<(Base, Vec<String>)> {
+fn chain_from(
+    text: &str,
+    tokens: &[Token],
+    from: usize,
+    end: usize,
+) -> Option<(Base, Vec<String>)> {
+    let (mut i, end) = trim_expr(text, tokens, from, end);
     let base = match &tokens.get(i)?.kind {
         Kind::Var(v) if v == "this" => Base::This,
         Kind::Var(v) => Base::Var(v.clone()),
@@ -260,13 +398,21 @@ fn chain_from(tokens: &[Token], mut i: usize, end: usize) -> Option<(Base, Vec<S
         if tokens[i].kind != Kind::ObjectOp {
             return None;
         }
-        path.push(ident(tokens, i + 1)?.to_owned());
-        i += 2;
+        let name = ident(tokens, i + 1)?;
+        if i + 2 < end && tokens[i + 2].kind == Kind::Open('(') {
+            let close = matching_close(tokens, i + 2, end)?;
+            path.push(format!("{name}()"));
+            i = close + 1;
+        } else {
+            path.push(name.to_owned());
+            i += 2;
+        }
     }
     Some((base, path))
 }
 
-fn statement_origin(tokens: &[Token], from: usize, end: usize) -> Option<Origin> {
+fn statement_origin(text: &str, tokens: &[Token], from: usize, end: usize) -> Option<Origin> {
+    let (from, end) = trim_expr(text, tokens, from, end);
     let first = tokens.get(from)?;
     if ident(tokens, from) == Some("new") {
         return Some(Origin::Class {
@@ -277,7 +423,7 @@ fn statement_origin(tokens: &[Token], from: usize, end: usize) -> Option<Origin>
     if let Kind::Ident(class) = &first.kind
         && tokens.get(from + 1).map(|t| &t.kind) == Some(&Kind::DoubleColon)
     {
-        let mut last = None;
+        let mut calls = Vec::new();
         let mut depth = 0i32;
         for k in from + 2..end {
             match tokens[k].kind {
@@ -293,23 +439,40 @@ fn statement_origin(tokens: &[Token], from: usize, end: usize) -> Option<Origin>
                     Some(Kind::ObjectOp | Kind::DoubleColon)
                 )
             {
-                last = Some(name);
+                calls.push(name);
             }
         }
-        let last = last?;
-        let many = if SINGLE.contains(&last) {
-            false
-        } else if MANY.contains(&last) {
-            true
-        } else {
-            return None;
+        let last = *calls.last()?;
+        if SINGLE.contains(&last) {
+            return Some(Origin::Class {
+                name: short(class),
+                many: false,
+            });
+        }
+        if MANY.contains(&last) {
+            return Some(Origin::Class {
+                name: short(class),
+                many: true,
+            });
+        }
+        return match crate::relations::after_call(crate::relations::Shape::Query, last) {
+            Some(crate::relations::Shape::Model) => Some(Origin::Class {
+                name: short(class),
+                many: false,
+            }),
+            Some(crate::relations::Shape::Many) => Some(Origin::Class {
+                name: short(class),
+                many: true,
+            }),
+            Some(crate::relations::Shape::Query) => Some(Origin::Query { name: short(class) }),
+            Some(crate::relations::Shape::Factory) | None => Some(Origin::Chain {
+                base: Base::Static(short(class)),
+                path: calls.into_iter().map(|c| format!("{c}()")).collect(),
+                element: false,
+            }),
         };
-        return Some(Origin::Class {
-            name: short(class),
-            many,
-        });
     }
-    let (base, path) = chain_from(tokens, from, end)?;
+    let (base, path) = chain_from(text, tokens, from, end)?;
     Some(Origin::Chain {
         base,
         path,
@@ -360,11 +523,20 @@ pub fn origin(text: &str, cursor: usize, var: &str) -> Option<Origin> {
             continue;
         }
         if tokens.get(i + 1).map(|t| &t.kind) == Some(&Kind::Assign) {
-            let end = tokens[i + 2..]
-                .iter()
-                .position(|t| t.kind == Kind::Semicolon)
-                .map_or(tokens.len(), |p| i + 2 + p);
-            if let Some(o) = statement_origin(&tokens, i + 2, end) {
+            let mut end = tokens.len();
+            let mut depth = 0i32;
+            for (k, tok) in tokens.iter().enumerate().skip(i + 2) {
+                match tok.kind {
+                    Kind::Open(_) => depth += 1,
+                    Kind::Close(_) => depth -= 1,
+                    Kind::Semicolon if depth == 0 => {
+                        end = k;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(o) = statement_origin(text, &tokens, i + 2, end) {
                 found = Some(o);
             }
             continue;
@@ -384,21 +556,36 @@ pub fn origin(text: &str, cursor: usize, var: &str) -> Option<Origin> {
             None
         };
         let Some(as_at) = as_at else { continue };
-        let Some(open) = tokens[..as_at]
-            .iter()
-            .rposition(|t| t.kind == Kind::Open('('))
-        else {
+        let Some(open) = enclosing_open_paren(&tokens, as_at) else {
             continue;
         };
         if open == 0 || ident(&tokens, open - 1) != Some("foreach") {
             continue;
         }
-        if let Some((base, path)) = chain_from(&tokens, open + 1, as_at) {
+        if let Some((base, path)) = chain_from(text, &tokens, open + 1, as_at) {
             found = Some(Origin::Chain {
                 base,
                 path,
                 element: true,
             });
+        } else if let Some(origin) = statement_origin(text, &tokens, open + 1, as_at) {
+            match origin {
+                Origin::Class { name, many: true } => {
+                    found = Some(Origin::Class { name, many: false });
+                }
+                Origin::Chain {
+                    base,
+                    path,
+                    element: false,
+                } => {
+                    found = Some(Origin::Chain {
+                        base,
+                        path,
+                        element: true,
+                    });
+                }
+                _ => {}
+            }
         }
     }
     if let Some(class) = docblock(&text[scope..cursor], var) {
@@ -588,6 +775,91 @@ pub fn is_many(kind: &str) -> bool {
     )
 }
 
+/// Extract `@property`, `@property-read`, and `@property-write` declarations from PHPDoc.
+/// Returns `(name_without_dollar, type_str, byte_offset_of_name)`.
+pub fn phpdoc_properties(text: &str) -> Vec<(String, String, usize)> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed_start = line
+            .find(|c: char| !c.is_whitespace())
+            .unwrap_or(line.len());
+        let body = &line[trimmed_start..];
+        for tag in ["@property-read", "@property-write", "@property"] {
+            if let Some(pos) = body.find(tag) {
+                let after_idx = pos + tag.len();
+                let after = &body[after_idx..];
+                if !after.starts_with(|c: char| c.is_whitespace()) {
+                    continue;
+                }
+                let rest_trimmed = after.trim_start();
+                let mut parts = rest_trimmed.split_whitespace();
+                let (Some(ty), Some(var)) = (parts.next(), parts.next()) else {
+                    break;
+                };
+                if let Some(name) = var.strip_prefix('$')
+                    && !name.is_empty()
+                    && name.chars().all(is_word)
+                {
+                    let var_pos = body[after_idx..].find(var).unwrap_or(0);
+                    let name_offset = offset + trimmed_start + after_idx + var_pos + 1;
+                    out.push((name.to_owned(), ty.to_owned(), name_offset));
+                }
+                break;
+            }
+        }
+        offset += line.len();
+    }
+    out
+}
+
+/// Extract literal field names from `$fillable = [...]` or `#[Fillable([...])]`
+/// along with the byte offset of each field name inside the string literal.
+pub fn fillable_fields(text: &str) -> Vec<(String, usize)> {
+    if !text.contains("fillable") && !text.contains("Fillable") {
+        return Vec::new();
+    }
+    let tokens = tokenize(text, 0, text.len());
+    let mut out = Vec::new();
+    for i in 0..tokens.len() {
+        let array_start = if matches!(&tokens[i].kind, Kind::Var(v) if v == "fillable")
+            && tokens.get(i + 1).is_some_and(|t| t.kind == Kind::Assign)
+            && tokens.get(i + 2).is_some_and(|t| t.kind == Kind::Open('['))
+        {
+            Some(i + 2)
+        } else if tokens[i].kind == Kind::Hash
+            && tokens.get(i + 1).is_some_and(|t| t.kind == Kind::Open('['))
+            && ident(&tokens, i + 2).is_some_and(|n| n.rsplit('\\').next() == Some("Fillable"))
+            && tokens.get(i + 3).is_some_and(|t| t.kind == Kind::Open('('))
+            && tokens.get(i + 4).is_some_and(|t| t.kind == Kind::Open('['))
+        {
+            Some(i + 4)
+        } else {
+            None
+        };
+        let Some(open) = array_start else {
+            continue;
+        };
+        let mut depth = 0usize;
+        for tok in tokens.iter().skip(open) {
+            match &tok.kind {
+                Kind::Open('[') => depth += 1,
+                Kind::Close(']') => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Kind::Str { value, .. } if depth == 1 && !value.is_empty() => {
+                    out.push((value.clone(), tok.start));
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 pub fn word_span(text: &str, cursor: usize) -> Option<(usize, usize)> {
     let cursor = cursor.min(text.len());
     if !text.is_char_boundary(cursor) {
@@ -748,7 +1020,12 @@ mod tests {
         };
         assert_eq!(origin(&text, cursor, "order"), class("Order", false));
         assert_eq!(origin(&text, cursor, "list"), class("Order", true));
-        assert_eq!(origin(&text, cursor, "builder"), None);
+        assert_eq!(
+            origin(&text, cursor, "builder"),
+            Some(Origin::Query {
+                name: "Order".into()
+            })
+        );
         assert_eq!(origin(&text, cursor, "shop"), class("Shop", false));
         assert_eq!(
             origin(&text, cursor, "request"),
@@ -780,5 +1057,124 @@ mod tests {
         );
         assert_eq!(origin(&text, cursor, "product"), class("Product", false));
         assert_eq!(origin(&text, cursor, "fresh"), class("Review", false));
+    }
+
+    #[test]
+    fn infers_across_closures_split_builders_and_foreach_expressions() {
+        let text = r#"<?php
+class ProductController
+{
+    public function show($paginator)
+    {
+        $res = ProductImage::query()
+            ->where(function ($q) {
+                $q->where('active', true);
+            })
+            ->first();
+
+        $list = ProductImage::query()
+            ->where(function ($q) {
+                $q->where('sort_order', '>', 0);
+            })
+            ->get();
+
+        foreach ($list ?? [] as $row) {
+        }
+
+        $q = ProductImage::query();
+        $split = $q->first();
+
+        foreach (ProductImage::query()->get() as $direct) {
+        }
+
+        foreach ($paginator->items() as $pageItem) {
+        }
+        |
+    }
+}
+"#;
+        let cursor = text.find('|').unwrap();
+        let text = text.replace('|', "");
+        let class = |name: &str, many: bool| {
+            Some(Origin::Class {
+                name: name.into(),
+                many,
+            })
+        };
+        assert_eq!(origin(&text, cursor, "res"), class("ProductImage", false));
+        assert_eq!(origin(&text, cursor, "list"), class("ProductImage", true));
+        assert_eq!(
+            origin(&text, cursor, "row"),
+            Some(Origin::Chain {
+                base: Base::Var("list".into()),
+                path: vec![],
+                element: true
+            })
+        );
+        assert_eq!(
+            origin(&text, cursor, "q"),
+            Some(Origin::Query {
+                name: "ProductImage".into()
+            })
+        );
+        assert_eq!(
+            origin(&text, cursor, "split"),
+            Some(Origin::Chain {
+                base: Base::Var("q".into()),
+                path: vec!["first()".into()],
+                element: false
+            })
+        );
+        assert_eq!(
+            origin(&text, cursor, "direct"),
+            class("ProductImage", false)
+        );
+        assert_eq!(
+            origin(&text, cursor, "pageItem"),
+            Some(Origin::Chain {
+                base: Base::Var("paginator".into()),
+                path: vec!["items()".into()],
+                element: true
+            })
+        );
+    }
+
+    #[test]
+    fn extracts_phpdoc_properties_and_fillable_fields() {
+        let model = r#"<?php
+/**
+ * @property int $id
+ * @property-read string|null $full_url
+ * @property-write bool $flag
+ */
+#[Fillable(['attr_a', 'attr_b'])]
+class ProductImage extends Model
+{
+    protected $fillable = ['url', 'sort_order'];
+}
+"#;
+        let props: Vec<(String, String)> = phpdoc_properties(model)
+            .into_iter()
+            .map(|(n, ty, off)| {
+                assert_eq!(&model[off..off + n.len()], n);
+                (n, ty)
+            })
+            .collect();
+        assert_eq!(
+            props,
+            [
+                ("id".into(), "int".into()),
+                ("full_url".into(), "string|null".into()),
+                ("flag".into(), "bool".into()),
+            ]
+        );
+        let fillable: Vec<String> = fillable_fields(model)
+            .into_iter()
+            .map(|(n, off)| {
+                assert_eq!(&model[off..off + n.len()], n);
+                n
+            })
+            .collect();
+        assert_eq!(fillable, ["attr_a", "attr_b", "url", "sort_order"]);
     }
 }

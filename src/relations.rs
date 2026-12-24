@@ -386,6 +386,7 @@ const MANY_ELEMENT: &[&str] = &[
 ];
 
 const MANY_CHAIN: &[&str] = &[
+    "items",
     "filter",
     "reject",
     "where",
