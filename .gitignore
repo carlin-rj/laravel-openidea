@@ -4,3 +4,4 @@
 /build
 *.oiplugin
 .DS_Store
+.openidea
