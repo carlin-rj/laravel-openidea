@@ -1234,24 +1234,19 @@ impl Laravel {
                 Some(eloquent::Origin::Class { name, many }) => {
                     (name, if many { Shape::Many } else { Shape::Model })
                 }
+                Some(eloquent::Origin::Query { name }) => (name, Shape::Query),
                 Some(eloquent::Origin::Chain {
                     base,
                     path,
                     element,
                 }) => {
-                    let (model, many) =
-                        self.model_of(project, root, (text, cursor), &base, &path, depth + 1)?;
-                    if element && !many {
-                        return None;
+                    let (model, inner) =
+                        self.chain_of(project, root, (text, cursor), &base, &path, depth + 1)?;
+                    match (element, inner) {
+                        (true, Shape::Many) => (model, Shape::Model),
+                        (true, _) => return None,
+                        (false, shape) => (model, shape),
                     }
-                    (
-                        model,
-                        if many && !element {
-                            Shape::Many
-                        } else {
-                            Shape::Model
-                        },
-                    )
                 }
                 None => {
                     let param =
@@ -1263,7 +1258,9 @@ impl Laravel {
                 }
             },
         };
-        if !models.contains(&current) {
+        if !models.contains(&current)
+            && container::resolve_project_model(project, text, &current).is_none()
+        {
             return None;
         }
         let relations = self.cache.get(RefKind::Relation, project, root);
@@ -1408,6 +1405,33 @@ impl Laravel {
         }
     }
 
+    fn model_source(
+        &mut self,
+        project: &Project,
+        root: &str,
+        caller_text: &str,
+        model: &str,
+    ) -> Option<(String, String, String)> {
+        if let Some(path) = self
+            .cache
+            .get(RefKind::Model, project, root)
+            .iter()
+            .find(|e| e.key == model)
+            .map(|e| e.location.path.clone())
+            && let Ok(src) = crate::project::read_listed(project, &path)
+        {
+            let (ns, _) = indexer::imports(&src);
+            let fqn = if ns.is_empty() {
+                model.to_owned()
+            } else {
+                format!("{ns}\\{model}")
+            };
+            return Some((fqn, path, src));
+        }
+        let (fqn, rel_path, src) = container::resolve_project_model(project, caller_text, model)?;
+        Some((fqn, project::join(root, &rel_path), src))
+    }
+
     fn model_text(&mut self, project: &Project, root: &str, model: &str) -> Option<String> {
         let path = self
             .cache
@@ -1531,13 +1555,21 @@ impl Laravel {
             Shape::Model => {}
         }
         let mut out = Vec::new();
+        let mut seen_fields = BTreeSet::new();
+        let mut seen_relations = BTreeSet::new();
+        let lower_typed = typed.to_lowercase();
+        let model_source = self.model_source(project, root, &doc.text, &model);
+        let model_text = model_source
+            .as_ref()
+            .map(|(_, _, src)| src.as_str())
+            .unwrap_or("");
         if let Some(table) = self.model_table(project, root, &model) {
-            let model_text = self.model_text(project, root, &model).unwrap_or_default();
             let columns: Vec<Entry> = self
                 .prefixed(RefKind::Column, project, root, &table)
                 .into_iter()
                 .map(|e| {
-                    let cast = casts::resolve(project, root, &model_text, &e.key);
+                    seen_fields.insert(e.key.to_ascii_lowercase());
+                    let cast = casts::resolve(project, root, model_text, &e.key);
                     match (cast, e.detail.as_deref()) {
                         (Some(c), Some(d)) => Entry {
                             detail: Some(format!("{d} → {}", c.label)),
@@ -1557,6 +1589,7 @@ impl Laravel {
             .prefixed(RefKind::Relation, project, root, &model)
             .into_iter()
             .map(|e| {
+                seen_relations.insert(e.key.to_ascii_lowercase());
                 let detail = e.detail.as_deref().map(|d| {
                     let kind = d.split('(').next().unwrap_or(d);
                     match relation_target(Some(d)) {
@@ -1575,6 +1608,64 @@ impl Laravel {
                     i
                 }),
         );
+        if let Some((fqn, _, src)) = model_source {
+            let mut push_field = |name: &str, detail: String, rank: &str| {
+                let lower = name.to_ascii_lowercase();
+                if seen_fields.contains(&lower) || seen_relations.contains(&lower) {
+                    return;
+                }
+                seen_fields.insert(lower.clone());
+                if lower.contains(&lower_typed) {
+                    out.push(CompletionItem {
+                        detail: Some(detail),
+                        replace: Some(replace),
+                        sort_text: Some(format!("{rank}{name}")),
+                        ..CompletionItem::new(
+                            name,
+                            openidea_plugin::providers::CompletionKind::Field,
+                        )
+                    });
+                }
+            };
+            for (name, ty, _) in eloquent::phpdoc_properties(&src) {
+                push_field(&name, format!("{ty} · @property"), "1");
+            }
+            for (name, _) in eloquent::fillable_fields(&src) {
+                push_field(&name, format!("fillable · {model}"), "1");
+            }
+            if let Some(members) = container::collect_members(project, &fqn, true) {
+                for (name, ty) in &members.properties {
+                    let detail = if ty.is_empty() {
+                        model.clone()
+                    } else {
+                        ty.clone()
+                    };
+                    push_field(name, detail, "1");
+                }
+                let methods: Vec<(&str, &str)> = members
+                    .methods
+                    .iter()
+                    .filter(|(name, _, is_static)| {
+                        if *is_static {
+                            return false;
+                        }
+                        let lower = name.to_ascii_lowercase();
+                        if seen_relations.contains(&lower) {
+                            return false;
+                        }
+                        !name
+                            .strip_prefix("scope")
+                            .is_some_and(|rest| rest.chars().next().is_some_and(char::is_uppercase))
+                    })
+                    .map(|(n, s, _)| (n.as_str(), s.as_str()))
+                    .collect();
+                let mut calls = relations::method_items(&methods, &model, typed, replace);
+                for item in &mut calls {
+                    item.sort_text = item.sort_text.take().map(|s| format!("2{s}"));
+                }
+                out.extend(calls);
+            }
+        }
         Some(out)
     }
 
@@ -2055,16 +2146,25 @@ impl Laravel {
         {
             return Some(vec![location]);
         }
-        let table = self.model_table(project, root, &model)?;
-        let column = format!("{table}.{word}");
-        let found: Vec<Location> = self
-            .cache
-            .get(RefKind::Column, project, root)
-            .iter()
-            .filter(|e| e.key == column && !e.location.path.is_empty())
-            .map(|e| e.location.clone())
-            .collect();
-        (!found.is_empty()).then_some(found)
+        if let Some(table) = self.model_table(project, root, &model) {
+            let column = format!("{table}.{word}");
+            let found: Vec<Location> = self
+                .cache
+                .get(RefKind::Column, project, root)
+                .iter()
+                .filter(|e| e.key == column && !e.location.path.is_empty())
+                .map(|e| e.location.clone())
+                .collect();
+            if !found.is_empty() {
+                return Some(found);
+            }
+        }
+        if let Some((fqn, _, _)) = self.model_source(project, root, &doc.text, &model)
+            && let Some(loc) = container::find_member_in_fqn(project, root, &fqn, &word, true)
+        {
+            return Some(vec![loc]);
+        }
+        None
     }
 
     fn walk_relations(
@@ -7233,5 +7333,84 @@ return [
         let names = labels(&items);
         assert!(names.contains(&"charge"));
         assert!(names.contains(&"writeAudit"));
+    }
+
+    #[test]
+    fn model_query_first_get_foreach_and_non_standard_paths_work() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Traits/HasImageUrl.php",
+            "<?php\nnamespace App\\Traits;\ntrait HasImageUrl\n{\n    public function cdnUrl(): string { return ''; }\n}\n",
+        );
+        host.add_file(
+            "app/Entities/ProductImage.php",
+            "<?php\nnamespace App\\Entities;\nuse App\\Traits\\HasImageUrl;\nuse Illuminate\\Database\\Eloquent\\Model;\n/**\n * @property int $id\n * @property string $url\n */\nclass ProductImage extends Model\n{\n    use HasImageUrl;\n    protected $fillable = ['url', 'sort_order'];\n    public function fullUrl(bool $thumb = false): string { return ''; }\n    public function scopeActive($query) { return $query; }\n}\n",
+        );
+
+        let mut plugin = Laravel::default();
+        let src = r#"<?php
+namespace App\Http\Controllers;
+
+use App\Entities\ProductImage;
+
+class ProductController
+{
+    public function show()
+    {
+        $res = ProductImage::query()
+            ->where(function ($q) {
+                $q->where('id', 1);
+            })
+            ->first();
+        $res->fullUrl();
+        $res->
+
+        $list = ProductImage::query()
+            ->where(function ($q) {
+                $q->where('sort_order', '>', 0);
+            })
+            ->get();
+        foreach ($list as $a) {
+            $a->url;
+            $a->
+        }
+
+        $q = ProductImage::query();
+        $split = $q->first();
+        $split->
+
+        foreach (ProductImage::query()->get() as $direct) {
+            $direct->
+        }
+    }
+}
+"#;
+        let d = doc("app/Http/Controllers/ProductController.php", src);
+
+        for needle in ["$res->\n", "$a->\n", "$split->\n", "$direct->\n"] {
+            let off = src.find(needle).unwrap() + needle.len() - 1;
+            let got = plugin.completion(&d, position(src, off), Some(">"));
+            let names = labels(&got);
+            assert!(names.contains(&"id"), "{needle}: {names:?}");
+            assert!(names.contains(&"url"), "{needle}: {names:?}");
+            assert!(names.contains(&"sort_order"), "{needle}: {names:?}");
+            assert!(names.contains(&"fullUrl"), "{needle}: {names:?}");
+            assert!(names.contains(&"cdnUrl"), "{needle}: {names:?}");
+            assert!(!names.contains(&"scopeActive"), "{needle}: {names:?}");
+        }
+
+        let method_def = plugin.definition(&d, at(src, "fullUrl()", 2));
+        assert_eq!(method_def.len(), 1);
+        assert_eq!(method_def[0].path, "/project/app/Entities/ProductImage.php");
+        assert_eq!(method_def[0].range.start.line, 12);
+
+        let prop_def = plugin.definition(&d, at(src, "->url;", 3));
+        assert_eq!(prop_def.len(), 1);
+        assert_eq!(prop_def[0].path, "/project/app/Entities/ProductImage.php");
+        assert_eq!(prop_def[0].range.start.line, 6);
     }
 }
