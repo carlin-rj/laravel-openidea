@@ -77,6 +77,7 @@ Click on the name after `<x-` or `<livewire:`.
 | The name of a class, enum, interface or trait declaration, in a file under `app/` or `database/` | every place in the project that uses it — [Gutter usages](Gutter-Usages.md#ctrlclick-on-the-class-name) |
 | The method name of a scope (`scopePublished`, or a `#[Scope]` method) | every call of that scope — [Scopes](Scopes.md) |
 | The ability in `Gate::define('…')` | every `Gate::allows()`/`denies()`/…, `authorize()`, `can()`/`cannot()`, `@can` and `can:` middleware that uses it — [Middleware, gates and policies](Middleware-Gates-and-Policies.md) |
+| An array key in `config/**/*.php` | every `config('…')` and `Config::…` usage in PHP and Blade, including child keys under a parent array — [Config keys](Config-Keys.md#ctrlclick) |
 
 ### Route files
 
@@ -97,7 +98,7 @@ In `.env`, `.env.example` and the other `.env.*` files, Ctrl+click on a key (als
 ## Details
 
 - The plugin answers definitions in PHP, Blade and dotenv files. JSON, NEON, XML and JavaScript files get completion only.
-- The checks run in this order, and the first that matches wins: `.env` keys, cache keys, `Gate::define()` abilities, scope declarations, class declarations, factories, scope calls, route files, Eloquent members, then strings and Blade tags. That is why, in a route file, Ctrl+click on a route name opens the controller rather than the route itself.
+- The checks run in this order, and the first that matches wins: `.env` keys, `config/` array keys, cache keys, `Gate::define()` abilities, scope declarations, class declarations, factories, scope calls, route files, Eloquent members, then strings and Blade tags. That is why, in a route file, Ctrl+click on a route name opens the controller rather than the route itself.
 - Targets come from the plugin's indexes, which follow your saved files and changes on disk. A Blade file, a route or a translation created outside the editor appears once the IDE reports the change (or after *Laravel: Refresh Index*).
 - **Cache keys** need the hub's tab files in `storage/openidea/hub` (the plugin writes them with `process:php`, or `process:docker`, when an editor is focused). Without them Ctrl+click on a cache key does nothing. The key must be a plain string (not concatenated), as the first argument.
 - **Class declarations** list usages only once the plugin has read the project in the background; until then, the click lists nothing. The list is matched by the class's short name, leaves out comments and `use` imports, skips the file you are in and reads at most 300 files. The IDE's popup can mix in results from its other usage providers (the `use` lines in the screenshot are among them).
