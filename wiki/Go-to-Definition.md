@@ -86,7 +86,7 @@ In a file under `routes/` (or `Modules/<Module>/Routes/` when `nwidart/laravel-m
 
 ### Container-resolved method calls
 
-Ctrl+click on a method call resolved through the service container (`app(OrderService::class)->process()`, `resolve(OrderService::class)->process()`, `App::make(OrderService::class)->process()`, `app()->make(...)`, or a local variable `$service = app(OrderService::class); $service->process()`) opens that method on the resolved class, interface, trait, or parent class.
+Ctrl+click on a method call resolved through the service container (`app(OrderService::class)->process()`, `resolve(OrderService::class)->process()`, `App::make(OrderService::class)->process()`, `app()->make(...)`, or a local variable `$service = app(OrderService::class); $service->process()`) opens that method on the resolved class, interface, trait, or parent class. Find Usages / Show Usages on the method declaration lists those container-resolved call sites too (including calls that resolve through a subclass or trait).
 
 ### Cache keys
 

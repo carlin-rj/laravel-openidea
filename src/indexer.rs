@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const KEY: &str = "laravel-usages#";
 pub const ACTION_KEY: &str = "laravel-action#";
+pub const CONTAINER_METHOD_KEY: &str = "laravel-container-method#";
 
 const DECLARES: [&str; 5] = ["class", "interface", "trait", "enum", "function"];
 
@@ -18,6 +19,14 @@ pub fn class_key(fqn: &str) -> String {
 
 pub fn action_symbol_key(fqn: &str, method: &str) -> String {
     format!("{ACTION_KEY}{}@{method}", fqn.trim_start_matches('\\'))
+}
+
+pub fn container_method_key(fqn: &str, method: &str) -> String {
+    format!(
+        "{CONTAINER_METHOD_KEY}{}::{}",
+        fqn.trim_start_matches('\\'),
+        method.to_ascii_lowercase()
+    )
 }
 
 pub fn scope_key(model: &str, scope: &str) -> String {
@@ -468,6 +477,59 @@ impl Laravel {
         }
         edges
     }
+
+    /// Method declarations (`definitions`) and container-resolved calls (`references`)
+    /// share `laravel-container-method#{fqn}::{method}` (lowercased method name) so
+    /// OpenIDEA's Find Usages / Show Usages includes `app(Foo::class)->bar()` callers,
+    /// including calls that resolve to an ancestor class or trait method.
+    fn container_edges_in(&self, project: &Project, own: &str, text: &str) -> Edges {
+        let mut edges = Edges::default();
+        if !own.ends_with(".php") {
+            return edges;
+        }
+        let blade = own.ends_with(".blade.php");
+        let lines = Lines::new(text);
+        if !blade {
+            for method in crate::container::declared_methods(text) {
+                edges.definitions.push(Anchor {
+                    key: container_method_key(&method.class_fqn, &method.name),
+                    range: lines.range(text, method.start, method.end),
+                });
+            }
+        }
+        let found = if blade {
+            let cleaned = usages::clean(text, true);
+            crate::container::calls(&cleaned)
+        } else {
+            crate::container::calls(text)
+        };
+        if found.is_empty() {
+            return edges;
+        }
+        let project_map = crate::container::project_psr4_map(project);
+        let mut type_cache = BTreeMap::new();
+        for call in found {
+            let range = lines.range(text, call.start, call.end);
+            edges.references.push(Anchor {
+                key: container_method_key(&call.class_fqn, &call.method),
+                range,
+            });
+            if let Some(decl) = crate::container::declaring_fqn(
+                project,
+                &project_map,
+                &mut type_cache,
+                &call.class_fqn,
+                &call.method,
+            ) && !decl.eq_ignore_ascii_case(&call.class_fqn)
+            {
+                edges.references.push(Anchor {
+                    key: container_method_key(&decl, &call.method),
+                    range,
+                });
+            }
+        }
+        edges
+    }
 }
 
 impl Laravel {
@@ -588,6 +650,9 @@ impl DocumentIndexer for Laravel {
         let actions = self.action_edges_in(&project, &root, &own, &doc.text);
         edges.definitions.extend(actions.definitions);
         edges.references.extend(actions.references);
+        let container = self.container_edges_in(&project, &own, &doc.text);
+        edges.definitions.extend(container.definitions);
+        edges.references.extend(container.references);
         let keys = self.key_edges_in(&project, &root, &own, &doc.text);
         edges.definitions.extend(keys.definitions);
         edges.references.extend(keys.references);

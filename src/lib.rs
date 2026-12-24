@@ -7053,4 +7053,104 @@ return [
         assert!(vendor_edges.references.is_empty());
         assert!(vendor_edges.markers.is_empty());
     }
+
+    #[test]
+    fn container_method_calls_index_definitions_and_references_with_inheritance() {
+        use openidea_plugin::indexing::{Document as IndexDoc, DocumentIndexer};
+
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^10.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        let svc_src = "<?php\nnamespace App\\Services;\nclass OrderService\n{\n    public function fulfill(string $sn): void {}\n}\n";
+        let ctrl_src = "<?php\nnamespace App\\Http\\Controllers;\nuse App\\Services\\OrderService;\nuse Modules\\Billing\\Services\\InvoiceService;\nclass OrderController\n{\n    public function store()\n    {\n        app(OrderService::class)->fulfill('A1');\n        $svc = app(OrderService::class);\n        $svc->Fulfill('A2');\n        app(InvoiceService::class)->charge();\n        app(InvoiceService::class)->writeAudit();\n    }\n}\n";
+        let base_src = "<?php\nnamespace Modules\\Billing\\Services;\nuse Modules\\Billing\\Traits\\Auditable;\nabstract class BaseBilling\n{\n    use Auditable;\n    public function charge(): void {}\n}\n";
+        let trait_src = "<?php\nnamespace Modules\\Billing\\Traits;\ntrait Auditable\n{\n    public function writeAudit(): void {}\n}\n";
+        let inv_src = "<?php\nnamespace Modules\\Billing\\Services;\nclass InvoiceService extends BaseBilling {}\n";
+
+        host.add_file("app/Services/OrderService.php", svc_src);
+        host.add_file("app/Http/Controllers/OrderController.php", ctrl_src);
+        host.add_file("Modules/Billing/Services/BaseBilling.php", base_src);
+        host.add_file("Modules/Billing/Traits/Auditable.php", trait_src);
+        host.add_file("Modules/Billing/Services/InvoiceService.php", inv_src);
+
+        let mut plugin = Laravel::default();
+        let index = |plugin: &mut Laravel, rel: &str, text: &str| {
+            DocumentIndexer::index(
+                plugin,
+                &IndexDoc {
+                    path: format!("/project/{rel}"),
+                    text: text.into(),
+                    symbols: Vec::new(),
+                },
+            )
+        };
+
+        let svc_edges = index(&mut plugin, "app/Services/OrderService.php", svc_src);
+        let base_edges = index(
+            &mut plugin,
+            "Modules/Billing/Services/BaseBilling.php",
+            base_src,
+        );
+        let trait_edges = index(
+            &mut plugin,
+            "Modules/Billing/Traits/Auditable.php",
+            trait_src,
+        );
+        let ctrl_edges = index(
+            &mut plugin,
+            "app/Http/Controllers/OrderController.php",
+            ctrl_src,
+        );
+
+        let fulfill_key = "laravel-container-method#App\\Services\\OrderService::fulfill";
+        let charge_inv_key =
+            "laravel-container-method#Modules\\Billing\\Services\\InvoiceService::charge";
+        let charge_base_key =
+            "laravel-container-method#Modules\\Billing\\Services\\BaseBilling::charge";
+        let audit_trait_key =
+            "laravel-container-method#Modules\\Billing\\Traits\\Auditable::writeaudit";
+
+        assert!(svc_edges.definitions.iter().any(|a| a.key == fulfill_key));
+        assert!(
+            base_edges
+                .definitions
+                .iter()
+                .any(|a| a.key == charge_base_key)
+        );
+        assert!(
+            trait_edges
+                .definitions
+                .iter()
+                .any(|a| a.key == audit_trait_key)
+        );
+
+        let fulfill_refs: Vec<u32> = ctrl_edges
+            .references
+            .iter()
+            .filter(|a| a.key == fulfill_key)
+            .map(|a| a.range.start.line)
+            .collect();
+        assert_eq!(fulfill_refs, [8, 10]);
+
+        assert!(
+            ctrl_edges
+                .references
+                .iter()
+                .any(|a| a.key == charge_inv_key)
+        );
+        assert!(
+            ctrl_edges
+                .references
+                .iter()
+                .any(|a| a.key == charge_base_key)
+        );
+        assert!(
+            ctrl_edges
+                .references
+                .iter()
+                .any(|a| a.key == audit_trait_key)
+        );
+    }
 }
