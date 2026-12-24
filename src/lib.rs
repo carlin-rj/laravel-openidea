@@ -33,6 +33,7 @@ mod members;
 mod missing;
 mod modeldoc;
 mod modelmap;
+mod modules;
 mod namespaces;
 mod objects;
 mod panels;
@@ -83,7 +84,7 @@ const MAX_COMPLETIONS: usize = 500;
 const STATUS_ID: &str = "laravel";
 const USAGE_FILES: usize = 300;
 const MANY_CHANGES: usize = 200;
-const WATCHED: [&str; 14] = [
+const WATCHED: [&str; 15] = [
     "app/**",
     "routes/**",
     "config/**",
@@ -94,6 +95,7 @@ const WATCHED: [&str; 14] = [
     "bootstrap/app.php",
     "bootstrap/providers.php",
     "bootstrap/cache/routes-v7.php",
+    "modules_statuses.json",
     "composer.lock",
     "vendor/composer/installed.json",
     ".env",
@@ -143,12 +145,12 @@ pub struct Laravel {
     statuses: BTreeMap<String, String>,
 }
 
-const EVENT_SLICE: std::time::Duration = std::time::Duration::from_millis(250);
-const WARM_SLICE: std::time::Duration = std::time::Duration::from_millis(1500);
-const REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_millis(3500);
-const COLD_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+const EVENT_SLICE: std::time::Duration = std::time::Duration::from_millis(120);
+const WARM_SLICE: std::time::Duration = std::time::Duration::from_millis(250);
+const REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_millis(350);
+const COLD_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 const PROVIDER_SLICE: std::time::Duration = std::time::Duration::from_millis(60);
-pub(crate) const VIEW_SLICE: std::time::Duration = std::time::Duration::from_millis(2500);
+pub(crate) const VIEW_SLICE: std::time::Duration = std::time::Duration::from_millis(350);
 
 fn kebab(name: &str) -> String {
     let mut out = String::new();

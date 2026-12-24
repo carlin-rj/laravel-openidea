@@ -339,10 +339,20 @@ pub fn discover(project: &Project, root: &str) -> Vec<Command> {
             }
         }
     }
-    for path in find(project, root, "app/**/*.php", 20_000) {
+    let mut app_paths = find(project, root, "app/**/*.php", 20_000);
+    app_paths.extend(crate::modules::find_in_enabled(
+        project,
+        root,
+        "Console/**/*.php",
+        2000,
+    ));
+    for path in app_paths {
         let Ok(text) = crate::project::read_listed(project, &path) else {
             continue;
         };
+        if !text.contains("Command") && !text.contains("Signature") {
+            continue;
+        }
         let command_class = crate::index::parse_class(&text)
             .and_then(|c| c.extends)
             .is_some_and(|e| e.ends_with("Command"));
@@ -350,8 +360,10 @@ pub fn discover(project: &Project, root: &str) -> Vec<Command> {
             continue;
         }
         if let Some(mut command) = parse_command_file(&text) {
-            command.source = "app".into();
-            command.file = crate::project::rel(root, &path).to_owned();
+            let rel_path = crate::project::rel(root, &path).replace('\\', "/");
+            command.source = crate::modules::module_of_rel(&rel_path)
+                .map_or_else(|| "app".into(), str::to_owned);
+            command.file = rel_path;
             by_name.insert(command.name.clone(), command);
         }
     }

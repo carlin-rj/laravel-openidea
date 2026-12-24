@@ -39,6 +39,28 @@ pub fn index(project: &Project, root: &str) -> Vec<Entry> {
         };
         out.extend(entries(name.replace('/', "."), &relative, &path, &text));
     }
+    for path in crate::modules::find_in_enabled(project, root, "Config/**/*.php", 500) {
+        let relative = rel(root, &path).replace('\\', "/");
+        let Some(module) = crate::modules::module_of_rel(&relative) else {
+            continue;
+        };
+        let dir = format!("Modules/{module}/Config/");
+        let Some(stem) = relative
+            .strip_prefix(&dir)
+            .and_then(|n| n.strip_suffix(".php"))
+        else {
+            continue;
+        };
+        let Ok(text) = crate::project::read_listed(project, &path) else {
+            continue;
+        };
+        let prefix = if stem == "config" {
+            module.to_ascii_lowercase()
+        } else {
+            stem.replace('/', ".")
+        };
+        out.extend(entries(prefix, &relative, &path, &text));
+    }
     for name in FRAMEWORK_FILES {
         let relative = format!("{FRAMEWORK_DIR}{name}.php");
         let Ok(text) = project.read_file(&relative) else {

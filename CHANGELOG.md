@@ -6,6 +6,7 @@ All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](h
 
 - Go to Definition on container-resolved method calls (`app(Foo::class)->bar()`, `resolve(Foo::class)->bar()`, `App::make(Foo::class)->bar()`, `app()->make(...)`, and local `$svc = app(Foo::class); $svc->bar()`), resolving classes, interfaces, traits, and parent classes via Composer PSR-4.
 - Ctrl+click on an array key in `config/**/*.php` lists every `config('…')` and `Config::…` usage in PHP and Blade, including child keys when clicking a parent array key. Usages under Composer PSR-4 directories outside `app/` (for example a local `packages/` tree) and published package configs in `vendor/` (scanned on demand) are included too.
+- Hub panel and project indexes now read enabled `nwidart/laravel-modules` (`Modules/<Module>/`) code: classes, controllers, services, requests, enums, providers, bindings, observers, listeners, events, factories, routes, models, views, config, translations, migrations, jobs, mail/notifications, commands, policies, and tests, with `Modules/` files openable directly from Hub rows.
 
 ## 0.17.1
 

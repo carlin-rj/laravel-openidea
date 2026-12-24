@@ -21,30 +21,62 @@ pub struct Route {
     pub action: Option<(String, String)>,
 }
 
-pub fn index(project: &Project, root: &str) -> Vec<Entry> {
-    let mut out = Vec::new();
-    for path in find(project, root, "routes/**/*.php", 1000) {
+fn route_files(project: &Project, root: &str) -> Vec<String> {
+    let mut paths = find(project, root, "routes/**/*.php", 1000);
+    paths.extend(crate::modules::find_in_enabled(
+        project,
+        root,
+        "Routes/**/*.php",
+        1000,
+    ));
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Build both `RefKind::Route` and `RefKind::RouteAction` in a single pass over route files.
+pub fn index_all(project: &Project, root: &str) -> (Vec<Entry>, Vec<Entry>) {
+    let mut named = Vec::new();
+    let mut action_entries = Vec::new();
+    for path in route_files(project, root) {
         let Ok(text) = crate::project::read_listed(project, &path) else {
             continue;
         };
         let lines = Lines::new(&text);
-        out.extend(parse(&text).into_iter().filter_map(|r| {
-            Some(Entry {
-                key: r.name?,
-                detail: r.detail,
-                location: Location {
-                    path: path.clone(),
-                    range: lines.range(&text, r.start, r.end),
-                },
-            })
-        }));
+        for r in parse(&text) {
+            if let Some(name) = &r.name {
+                named.push(Entry {
+                    key: name.clone(),
+                    detail: r.detail.clone(),
+                    location: Location {
+                        path: path.clone(),
+                        range: lines.range(&text, r.start, r.end),
+                    },
+                });
+            }
+            if let Some((class, method)) = r.action {
+                let detail = match (&r.name, &r.detail) {
+                    (Some(n), Some(d)) => format!("{d} · {n}"),
+                    (None, Some(d)) => d.clone(),
+                    (Some(n), None) => n.clone(),
+                    (None, None) => String::new(),
+                };
+                action_entries.push(Entry::new(
+                    format!("{class}@{method}"),
+                    Some(detail),
+                    &path,
+                    lines.range(&text, r.start, r.end),
+                ));
+            }
+        }
     }
-    out.extend(super::folio::named_routes(project, root));
+    named.extend(super::folio::named_routes(project, root));
     if let Ok(text) = project.read_file(CACHE) {
-        let known: std::collections::BTreeSet<String> = out.iter().map(|e| e.key.clone()).collect();
+        let known: std::collections::BTreeSet<String> =
+            named.iter().map(|e| e.key.clone()).collect();
         let lines = Lines::new(&text);
         let path = crate::project::join(root, CACHE);
-        out.extend(
+        named.extend(
             cached(&text)
                 .into_iter()
                 .filter(|r| !known.contains(&r.name))
@@ -58,8 +90,8 @@ pub fn index(project: &Project, root: &str) -> Vec<Entry> {
                 }),
         );
     }
-    out.sort_by(|a, b| a.key.cmp(&b.key));
-    out
+    named.sort_by(|a, b| a.key.cmp(&b.key));
+    (named, action_entries)
 }
 
 pub const CACHE: &str = "bootstrap/cache/routes-v7.php";
@@ -132,34 +164,6 @@ pub fn cached(text: &str) -> Vec<Cached> {
                 .filter(|a| !a.starts_with("O:")),
             at: pair[0] + at,
         });
-    }
-    out
-}
-
-pub fn actions(project: &Project, root: &str) -> Vec<Entry> {
-    let mut out = Vec::new();
-    for path in find(project, root, "routes/**/*.php", 1000) {
-        let Ok(text) = crate::project::read_listed(project, &path) else {
-            continue;
-        };
-        let lines = Lines::new(&text);
-        for r in parse(&text) {
-            let Some((class, method)) = r.action else {
-                continue;
-            };
-            let detail = match (&r.name, &r.detail) {
-                (Some(n), Some(d)) => format!("{d} · {n}"),
-                (None, Some(d)) => d.clone(),
-                (Some(n), None) => n.clone(),
-                (None, None) => String::new(),
-            };
-            out.push(Entry::new(
-                format!("{class}@{method}"),
-                Some(detail),
-                &path,
-                lines.range(&text, r.start, r.end),
-            ));
-        }
     }
     out
 }

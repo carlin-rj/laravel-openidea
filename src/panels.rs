@@ -28,8 +28,9 @@ const HISTORY_SIZE: usize = 20;
 const MAX_ROWS: usize = 5000;
 const MAX_OUTPUT: usize = 400_000;
 const MAX_MESSAGE: usize = 900_000;
-const PROJECT_DIRS: [&str; 10] = [
+const PROJECT_DIRS: [&str; 11] = [
     "app/",
+    "Modules/",
     "routes/",
     "config/",
     "database/",
@@ -705,6 +706,7 @@ impl Laravel {
     }
 
     fn overview(&mut self, view: &str, ctx: &Invocation) -> Result<(), Error> {
+        let started = std::time::Instant::now();
         let (project, root) = project(ctx)?;
         let env_value = |key: &str| {
             [".env", ".env.example"].iter().find_map(|f| {
@@ -733,7 +735,18 @@ impl Laravel {
                     .collect()
             })
             .unwrap_or_default();
-        let mut count = |kind: RefKind| self.cache.get(kind, &project, &root).len();
+        let index_budget = std::time::Duration::from_millis(320);
+        let mut partial_index = false;
+        let mut count = |kind: RefKind| {
+            if let Some(len) = self.cache.built_len(&root, kind) {
+                len
+            } else if started.elapsed() < index_budget {
+                self.cache.get(kind, &project, &root).len()
+            } else {
+                partial_index = true;
+                0
+            }
+        };
         let counts = json!({
             "routes": count(RefKind::RouteAction).max(count(RefKind::Route)),
             "models": count(RefKind::Model),
@@ -747,17 +760,36 @@ impl Laravel {
             "openapi": count(RefKind::OpenApi),
         });
         let mut counts = counts;
-        let scan = self.cached_scan(&project, &root);
+        let scan_budget = crate::VIEW_SLICE
+            .saturating_sub(started.elapsed())
+            .min(std::time::Duration::from_millis(200));
+        if !scan_budget.is_zero() {
+            self.read_project(&project, &root, scan_budget);
+        }
+        let scan = self.store(&root).scan();
         if let Some(map) = counts.as_object_mut() {
             for (k, v) in sections::counts(&scan, &project, &root) {
                 map.insert(k.to_owned(), json!(v));
             }
-            map.insert(
-                "scopes".into(),
-                json!(self.cache.get(RefKind::Scope, &project, &root).len()),
-            );
+            let scopes = self
+                .cache
+                .built_len(&root, RefKind::Scope)
+                .unwrap_or_else(|| {
+                    if started.elapsed() < index_budget {
+                        self.cache.get(RefKind::Scope, &project, &root).len()
+                    } else {
+                        0
+                    }
+                });
+            map.insert("scopes".into(), json!(scopes));
         }
-        let commands = self.artisan_commands(&project, &root, false).len();
+        let commands = if started.elapsed() < std::time::Duration::from_millis(200) {
+            self.artisan_commands(&project, &root, false).len()
+        } else {
+            self.commands.get(&root).map_or(0, |c| c.len())
+        };
+        let scanning =
+            !self.store(&root).ready() || partial_index || !self.commands.contains_key(&root);
         let mode = runner::detect(&project);
         post(
             view,
@@ -773,6 +805,7 @@ impl Laravel {
                 "packages": packages,
                 "counts": counts,
                 "commands": commands,
+                "scanning": scanning,
             }),
         );
         Ok(())
@@ -798,6 +831,10 @@ impl Laravel {
         match id {
             "routes" => {
                 let controllers = self.cache.get(RefKind::Controller, project, root);
+                let controller_map: std::collections::BTreeMap<&str, &Location> = controllers
+                    .iter()
+                    .map(|c| (c.key.as_str(), &c.location))
+                    .collect();
                 let mut seen = BTreeSet::new();
                 let mut rows = Vec::new();
                 for e in self.cache.get(RefKind::RouteAction, project, root).iter() {
@@ -806,10 +843,8 @@ impl Laravel {
                         detail.split_once(" · ").unwrap_or((detail.as_str(), ""));
                     let (method, uri) = head_part.split_once(' ').unwrap_or((head_part, ""));
                     seen.insert((e.location.path.clone(), e.location.range.start.line));
-                    let method_location = controllers
-                        .iter()
-                        .find(|c| c.key == e.key.replace('@', "."))
-                        .map(|c| c.location.clone());
+                    let lookup = e.key.replace('@', ".");
+                    let method_location = controller_map.get(lookup.as_str()).copied();
                     let controller = e
                         .key
                         .split('@')
@@ -829,7 +864,7 @@ impl Laravel {
                             prefix(uri),
                             controller,
                         ],
-                        method_location.as_ref().or(Some(&e.location)),
+                        method_location.or(Some(&e.location)),
                     ));
                 }
                 let cached_actions: std::collections::BTreeMap<String, String> = project
@@ -917,33 +952,72 @@ impl Laravel {
                         .cmp(&b.cells[1])
                         .then_with(|| a.cells[0].cmp(&b.cells[0]))
                 });
-                let tests: Vec<(String, String)> =
-                    crate::project::find(project, root, "tests/**/*.php", 20_000)
+                let mut test_paths = crate::project::find(project, root, "tests/**/*.php", 20_000);
+                test_paths.extend(crate::modules::find_in_enabled(
+                    project,
+                    root,
+                    "Tests/**/*.php",
+                    5000,
+                ));
+                test_paths.sort();
+                test_paths.dedup();
+                let mut test_names: Vec<String> = Vec::new();
+                let mut by_name: std::collections::BTreeMap<String, Vec<usize>> =
+                    std::collections::BTreeMap::new();
+                let mut test_uris: Vec<(usize, Vec<String>)> = Vec::new();
+                for p in test_paths {
+                    let Ok(text) = crate::project::read_listed(project, &p) else {
+                        continue;
+                    };
+                    let idx = test_names.len();
+                    test_names.push(
+                        rel(root, &p)
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    );
+                    let uris: Vec<String> = literals(&text)
+                        .map(str::to_owned)
+                        .collect::<BTreeSet<_>>()
                         .into_iter()
-                        .filter_map(|p| {
-                            let text = crate::project::read_listed(project, &p).ok()?;
-                            Some((
-                                rel(root, &p)
-                                    .rsplit('/')
-                                    .next()
-                                    .unwrap_or_default()
-                                    .to_owned(),
-                                text,
-                            ))
-                        })
                         .collect();
+                    let mut names = BTreeSet::new();
+                    for lit in text.split(['\'', '"']).skip(1).step_by(2) {
+                        if !lit.is_empty()
+                            && lit.len() < 120
+                            && !lit.contains(' ')
+                            && !lit.contains('/')
+                        {
+                            names.insert(lit.to_owned());
+                        }
+                    }
+                    for n in names {
+                        by_name.entry(n).or_default().push(idx);
+                    }
+                    if !uris.is_empty() {
+                        test_uris.push((idx, uris));
+                    }
+                }
                 for r in &mut rows {
-                    let name = r.cells[2].clone();
-                    let uri = r.cells[1].clone();
-                    let hits: Vec<&str> = tests
-                        .iter()
-                        .filter(|(_, t)| {
-                            (!name.is_empty()
-                                && (t.contains(&format!("'{name}'"))
-                                    || t.contains(&format!("\"{name}\""))))
-                                || (uri.len() > 1 && literals(t).any(|l| uri_matches(&uri, l)))
-                        })
-                        .map(|(f, _)| f.as_str())
+                    let name = &r.cells[2];
+                    let uri = &r.cells[1];
+                    let mut matched = BTreeSet::new();
+                    if !name.is_empty()
+                        && let Some(idxs) = by_name.get(name.as_str())
+                    {
+                        matched.extend(idxs.iter().copied());
+                    }
+                    if uri.len() > 1 {
+                        for (idx, uris) in &test_uris {
+                            if !matched.contains(idx) && uris.iter().any(|l| uri_matches(uri, l)) {
+                                matched.insert(*idx);
+                            }
+                        }
+                    }
+                    let hits: Vec<&str> = matched
+                        .into_iter()
+                        .map(|i| test_names[i].as_str())
                         .collect();
                     r.cells.push(match hits.as_slice() {
                         [] => "—".into(),
@@ -1209,9 +1283,10 @@ impl Laravel {
             return Err(Error::NotFound(format!("section {id}")));
         };
         t.rows.truncate(MAX_ROWS * 4);
+        let scanning = CODE_SECTIONS.contains(&id) && !self.store(&root).ready();
         post(
             view,
-            json!({ "type": "section", "id": id, "columns": t.columns, "rows": t.rows, "facets": t.facets, "actions": section_actions(id, &project) }),
+            json!({ "type": "section", "id": id, "columns": t.columns, "rows": t.rows, "facets": t.facets, "actions": section_actions(id, &project), "scanning": scanning }),
         );
         Ok(())
     }
@@ -2017,14 +2092,29 @@ impl Laravel {
                 line: entry.location.range.start.line + 1,
             }],
         }];
-        let migrations: Vec<(String, String)> =
-            crate::project::find(&project, &root, "database/migrations/**/*.php", 5000)
-                .into_iter()
-                .filter_map(|p| {
-                    let r = rel(&root, &p).to_owned();
-                    project.read_file(&r).ok().map(|t| (r, t))
-                })
-                .collect();
+        let mut migration_paths =
+            crate::project::find(&project, &root, "database/migrations/**/*.php", 5000);
+        migration_paths.extend(crate::modules::find_in_enabled(
+            &project,
+            &root,
+            "Database/Migrations/**/*.php",
+            5000,
+        ));
+        migration_paths.extend(crate::modules::find_in_enabled(
+            &project,
+            &root,
+            "Database/migrations/**/*.php",
+            5000,
+        ));
+        migration_paths.sort();
+        migration_paths.dedup();
+        let migrations: Vec<(String, String)> = migration_paths
+            .into_iter()
+            .filter_map(|p| {
+                let r = rel(&root, &p).to_owned();
+                project.read_file(&r).ok().map(|t| (r, t))
+            })
+            .collect();
         let found = modelmap::migrations(&migrations, &table);
         if !found.is_empty() {
             groups.push(Group {
@@ -2528,5 +2618,163 @@ mod tests {
             assert!(svg.trim_start().starts_with("<svg"), "{file}");
         }
         assert!(!hub.contains("__ICONS__"));
+    }
+
+    #[test]
+    fn hub_reads_enabled_nwidart_modules_and_skips_disabled() {
+        let host = openidea_plugin::mock::MockHost::install();
+        host.add_file("artisan", "");
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^10.0"}}"#,
+        );
+        host.add_file(
+            "modules_statuses.json",
+            r#"{"Billing": true, "Legacy": false}"#,
+        );
+        host.add_file(
+            "Modules/Billing/Http/Controllers/InvoiceController.php",
+            "<?php\nnamespace Modules\\Billing\\Http\\Controllers;\nclass InvoiceController extends Controller {\n    public function index() {}\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Services/BillingService.php",
+            "<?php\nnamespace Modules\\Billing\\Services;\nclass BillingService {}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Models/Invoice.php",
+            "<?php\nnamespace Modules\\Billing\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass Invoice extends Model {\n    public function scopePaid($q) {}\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Routes/api.php",
+            "<?php\nuse Modules\\Billing\\Http\\Controllers\\InvoiceController;\nRoute::get('/billing/invoices', [InvoiceController::class, 'index'])->name('billing.invoices.index');\n",
+        );
+        host.add_file(
+            "Modules/Billing/Config/config.php",
+            "<?php\nreturn ['currency' => 'USD'];\n",
+        );
+        host.add_file(
+            "Modules/Billing/Resources/views/invoices/show.blade.php",
+            "<div>Invoice</div>\n",
+        );
+        host.add_file(
+            "Modules/Billing/Resources/lang/en/messages.php",
+            "<?php\nreturn ['paid' => 'Paid'];\n",
+        );
+        host.add_file(
+            "Modules/Billing/Database/Migrations/2026_01_01_000000_create_invoices_table.php",
+            "<?php\nSchema::create('invoices', function (Blueprint $table) {\n    $table->id();\n});\n",
+        );
+        host.add_file(
+            "Modules/Billing/Jobs/SyncInvoiceJob.php",
+            "<?php\nnamespace Modules\\Billing\\Jobs;\nclass SyncInvoiceJob implements ShouldQueue {\n    public $queue = 'billing';\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Mail/InvoiceSent.php",
+            "<?php\nnamespace Modules\\Billing\\Mail;\nclass InvoiceSent extends Mailable {}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Console/SyncBilling.php",
+            "<?php\nnamespace Modules\\Billing\\Console;\nclass SyncBilling extends Command {\n    protected $signature = 'billing:sync';\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Policies/InvoicePolicy.php",
+            "<?php\nnamespace Modules\\Billing\\Policies;\nclass InvoicePolicy {\n    public function refund($user) {}\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Tests/Feature/InvoiceTest.php",
+            "<?php\nclass InvoiceTest {\n    public function test_creates_invoice() {}\n}\n",
+        );
+        host.add_file(
+            "Modules/Legacy/Services/OldService.php",
+            "<?php\nnamespace Modules\\Legacy\\Services;\nclass OldService {}\n",
+        );
+        host.add_file(
+            "Modules/Legacy/Models/OldModel.php",
+            "<?php\nnamespace Modules\\Legacy\\Models;\nclass OldModel extends Model {}\n",
+        );
+
+        let project = openidea_plugin::host::projects().unwrap().remove(0);
+        assert_eq!(
+            project_relative(
+                &project,
+                "/project",
+                "Modules/Billing/Services/BillingService.php"
+            )
+            .as_deref(),
+            Some("Modules/Billing/Services/BillingService.php")
+        );
+
+        let mut plugin = Laravel::default();
+        let mut scan = None;
+        let first_col = |t: Option<Table>| -> Vec<String> {
+            t.unwrap()
+                .rows
+                .into_iter()
+                .map(|r| r.cells[0].clone())
+                .collect()
+        };
+
+        let controllers =
+            first_col(plugin.build_section(&project, "/project", "controllers", &mut scan));
+        assert!(
+            controllers.contains(&"InvoiceController".to_owned()),
+            "{controllers:?}"
+        );
+        let classes = first_col(plugin.build_section(&project, "/project", "classes", &mut scan));
+        assert!(
+            classes.contains(&"BillingService".to_owned()),
+            "{classes:?}"
+        );
+        assert!(!classes.contains(&"OldService".to_owned()), "{classes:?}");
+
+        let routes = plugin
+            .build_section(&project, "/project", "routes", &mut scan)
+            .unwrap();
+        assert!(
+            routes
+                .rows
+                .iter()
+                .any(|r| r.cells[1] == "/billing/invoices"),
+            "{:?}",
+            routes.rows
+        );
+        let models = first_col(plugin.build_section(&project, "/project", "models", &mut scan));
+        assert!(models.contains(&"Invoice".to_owned()), "{models:?}");
+        assert!(!models.contains(&"OldModel".to_owned()), "{models:?}");
+        let tables = first_col(plugin.build_section(&project, "/project", "database", &mut scan));
+        assert!(tables.contains(&"invoices".to_owned()), "{tables:?}");
+        let views = first_col(plugin.build_section(&project, "/project", "views", &mut scan));
+        assert!(
+            views.contains(&"billing::invoices.show".to_owned()),
+            "{views:?}"
+        );
+        let config = first_col(plugin.build_section(&project, "/project", "config", &mut scan));
+        assert!(
+            config.contains(&"billing.currency".to_owned()),
+            "{config:?}"
+        );
+        let translations =
+            first_col(plugin.build_section(&project, "/project", "translations", &mut scan));
+        assert!(
+            translations.contains(&"billing::messages.paid".to_owned()),
+            "{translations:?}"
+        );
+        let queues = first_col(plugin.build_section(&project, "/project", "queues", &mut scan));
+        assert!(queues.contains(&"SyncInvoiceJob".to_owned()), "{queues:?}");
+        let mail = first_col(plugin.build_section(&project, "/project", "mail", &mut scan));
+        assert!(mail.contains(&"InvoiceSent".to_owned()), "{mail:?}");
+        let tests = first_col(plugin.build_section(&project, "/project", "tests", &mut scan));
+        assert!(
+            tests.contains(&"Modules/Billing/Tests/Feature/InvoiceTest.php".to_owned()),
+            "{tests:?}"
+        );
+
+        let commands = plugin.cache.get(RefKind::Command, &project, "/project");
+        assert!(
+            commands.iter().any(|e| e.key == "billing:sync"),
+            "{commands:?}"
+        );
+        let abilities = plugin.cache.get(RefKind::Ability, &project, "/project");
+        assert!(abilities.iter().any(|e| e.key == "refund"), "{abilities:?}");
     }
 }
