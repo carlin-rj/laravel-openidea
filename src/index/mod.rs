@@ -27,7 +27,7 @@ pub use classes::{Class, parse_class};
 
 const SLOW_INDEX_MS: u128 = 2000;
 pub use models::{is_model, plural, relation_of, table_for};
-pub use routes::parse as parse_routes;
+pub use routes::{parse as parse_routes, parse_with_root as parse_routes_with_root};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RefKind {
@@ -272,7 +272,9 @@ impl RefKind {
                         || statuses
                         || (module && (p.contains("/Models/") || p.contains("/Entities/")))
                 }
-                Self::Controller => has(&["app/"]),
+                Self::Controller => {
+                    has(&["app/"]) || statuses || (module && p.contains("/Http/Controllers/"))
+                }
                 Self::Component => has(&["resources/views/components/", "app/View/Components/"]),
                 Self::Livewire => has(&[
                     "app/Livewire/",
@@ -475,8 +477,24 @@ impl Cache {
     pub fn warm_until(&mut self, project: &Project, root: &str, deadline: Instant) -> bool {
         self.load_framework(project, root);
         for kind in RefKind::ALL {
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return false;
+            }
+            // Multi-module Route/Model indexes are built on demand. Starting them
+            // inside a short warm-up slice can exhaust WASM fuel mid-call.
+            if remaining < std::time::Duration::from_millis(400)
+                && matches!(
+                    kind,
+                    RefKind::Route
+                        | RefKind::RouteAction
+                        | RefKind::Model
+                        | RefKind::Relation
+                        | RefKind::Scope
+                        | RefKind::Pivot
+                )
+            {
+                continue;
             }
             self.get(kind, project, root);
         }

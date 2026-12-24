@@ -136,10 +136,20 @@ fn find_literal(text: &str, from: usize, to: usize, value: &str) -> Option<(usiz
     None
 }
 
+#[cfg(test)]
 pub fn missing_methods(
     text: &str,
     psr4: &[(String, String)],
     read: &dyn Fn(&str) -> Option<String>,
+) -> Vec<Missing> {
+    missing_methods_with_root(text, psr4, read, crate::index::routes::APP_CONTROLLERS)
+}
+
+pub fn missing_methods_with_root(
+    text: &str,
+    psr4: &[(String, String)],
+    read: &dyn Fn(&str) -> Option<String>,
+    root_ns: &str,
 ) -> Vec<Missing> {
     let path_of = |fqn: &str| -> Option<String> {
         psr4.iter().find_map(|(ns, dir)| {
@@ -161,11 +171,14 @@ pub fn missing_methods(
         Some((text, namespace))
     };
     let mut out: Vec<Missing> = Vec::new();
-    for route in crate::index::parse_routes(text) {
+    for route in crate::index::parse_routes_with_root(text, root_ns) {
         let Some((short, method)) = &route.action else {
             continue;
         };
-        let fqn = class_fqn(text, short);
+        let fqn = route
+            .class_fqn
+            .clone()
+            .unwrap_or_else(|| class_fqn(text, short));
         let Some(path) = path_of(&fqn) else { continue };
         let Methods::Known(known) = creates::class_methods(&fqn, &reader, 0) else {
             continue;
@@ -179,6 +192,15 @@ pub fn missing_methods(
             .is_some_and(|d| d.starts_with("resource "));
         let (start, end) = if resource {
             (route.start, route.end)
+        } else if let Some((s, e)) = route.action_span {
+            if method != "__invoke"
+                && let Some(raw) = text.get(s..e)
+                && let Some(at) = raw.find('@')
+            {
+                (s + at + 1, e)
+            } else {
+                (s, e)
+            }
         } else {
             let after = route.uri.map_or(route.start, |(_, e)| e);
             let (_, stop) = statement_span(text, after);
@@ -315,12 +337,19 @@ impl Laravel {
                 }
             }
         }
-        if own.starts_with("routes/")
-            && !own.ends_with(".blade.php")
+        let is_route_file = !own.ends_with(".blade.php")
+            && (own.starts_with("routes/")
+                || (crate::modules::route_file_source(&own).is_some()
+                    && crate::modules::namespace_for_route_file(
+                        &own,
+                        self.modules_for(project, root),
+                    )
+                    .is_some()));
+        if is_route_file
             && openidea_plugin::host::setting_bool("missingControllerMethodInspection")
                 .unwrap_or(true)
         {
-            for m in self.controller_gaps(project, text) {
+            for m in self.controller_gaps(project, root, path, text) {
                 out.push(
                     Diagnostic::new(
                         lines.range(text, m.start, m.end),
@@ -334,11 +363,24 @@ impl Laravel {
         out
     }
 
-    fn controller_gaps(&self, project: &Project, text: &str) -> Vec<Missing> {
+    fn controller_gaps(
+        &mut self,
+        project: &Project,
+        root: &str,
+        path: &str,
+        text: &str,
+    ) -> Vec<Missing> {
         let composer = project.read_file("composer.json").unwrap_or_default();
         let psr4 = crate::casts::psr4(&composer);
         let read = |p: &str| project.read_file(p).ok();
-        missing_methods(text, &psr4, &read)
+        let own = rel(root, path).replace('\\', "/");
+        let root_ns = if crate::modules::route_file_source(&own).is_some() {
+            crate::modules::namespace_for_route_file(&own, self.modules_for(project, root))
+                .unwrap_or_else(|| crate::index::routes::APP_CONTROLLERS.to_owned())
+        } else {
+            crate::index::routes::APP_CONTROLLERS.to_owned()
+        };
+        missing_methods_with_root(text, &psr4, &read, &root_ns)
     }
 
     pub(crate) fn create_at(
@@ -350,9 +392,17 @@ impl Laravel {
     ) -> Option<CreateRef> {
         let own = rel(root, &doc.path).replace('\\', "/");
         let blade = own.ends_with(".blade.php");
-        if own.starts_with("routes/") && !blade {
+        let is_route_file = !blade
+            && (own.starts_with("routes/")
+                || (crate::modules::route_file_source(&own).is_some()
+                    && crate::modules::namespace_for_route_file(
+                        &own,
+                        self.modules_for(project, root),
+                    )
+                    .is_some()));
+        if is_route_file {
             return self
-                .controller_gaps(project, &doc.text)
+                .controller_gaps(project, root, &doc.path, &doc.text)
                 .into_iter()
                 .find(|m| m.start <= cursor && cursor <= m.end)
                 .map(|m| CreateRef::Methods {
@@ -596,6 +646,31 @@ mod tests {
             ]
         );
         assert_eq!(found[1].path, "app/Http/Controllers/PhotoController.php");
+    }
+
+    #[test]
+    fn finds_missing_methods_for_namespaced_string_actions() {
+        let routes = "<?php\nRoute::namespace('Admin')->group(function () {\n    Route::get('/photos', 'PhotoController@archive');\n});\n";
+        let files = std::collections::BTreeMap::from([(
+            "app/Http/Controllers/Admin/PhotoController.php",
+            "<?php\nnamespace App\\Http\\Controllers\\Admin;\nclass PhotoController\n{\n    public function index() {}\n}\n",
+        )]);
+        let read = |p: &str| files.get(p).map(|t| (*t).to_owned());
+        let psr4 = vec![("App\\".to_owned(), "app/".to_owned())];
+        let found = missing_methods(routes, &psr4, &read);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (
+                &routes[found[0].start..found[0].end],
+                found[0].path.as_str(),
+                message(&found[0]).as_str()
+            ),
+            (
+                "archive",
+                "app/Http/Controllers/Admin/PhotoController.php",
+                "Method PhotoController::archive() not found"
+            )
+        );
     }
 
     #[test]

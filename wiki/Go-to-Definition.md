@@ -42,7 +42,7 @@ The string under the cursor is recognised by the call it is passed to (see each 
 | Disk, cache store, queue connection, log channel, database connection, mailer, guard, password broker, broadcaster | its entry in the `config/` file — [Drivers and connections](Drivers-and-Connections.md) |
 | Column in `where('…')`, `orderBy('…')`, `create(['…' => …])`, `$fillable`… | the migration line that creates the column — [Eloquent columns and relations](Eloquent-Columns-and-Relations.md) |
 | Relation in `with('…')`, `whereHas('…')`, `$with`… (each segment of `posts.comments`) | the relation method in the model |
-| Controller method in `[OrderController::class, 'show']`, `Route::get(…, [Controller::class, '…'])`, `action()` | the method in the controller |
+| Controller method in `[OrderController::class, 'show']`, `Route::get(…, [Controller::class, '…'])`, `'Controller@method'`, `'Sub\Controller@method'`, `['uses' => '…']`, `Route::controller(…)->group(…)`, `action()` | the controller class (class half of `'Controller@method'` or resource controller string) or method (following parent controllers in the project) |
 | Artisan command in `Artisan::call()`, `$schedule->command()` | where the command is declared |
 | Broadcast channel, Spatie role or permission, Sanctum token ability, Inertia page, Vite or `asset()` file, path helper argument | where it is defined, or the file itself — [Packages](Packages.md), [Helpers](Helpers.md), [Front-end files](Frontend-Files.md) |
 | swagger-php `ref: '#/components/schemas/…'` | the class that declares the schema |
@@ -76,12 +76,13 @@ Click on the name after `<x-` or `<livewire:`.
 | --- | --- |
 | The name of a class, enum, interface or trait declaration, in a file under `app/` or `database/` | every place in the project that uses it — [Gutter usages](Gutter-Usages.md#ctrlclick-on-the-class-name) |
 | The method name of a scope (`scopePublished`, or a `#[Scope]` method) | every call of that scope — [Scopes](Scopes.md) |
+| A public controller method name in `app/Http/Controllers/` or `Modules/<Module>/Http/Controllers/` | every route action that points to it |
 | The ability in `Gate::define('…')` | every `Gate::allows()`/`denies()`/…, `authorize()`, `can()`/`cannot()`, `@can` and `can:` middleware that uses it — [Middleware, gates and policies](Middleware-Gates-and-Policies.md) |
 | An array key in `config/**/*.php` | every `config('…')` and `Config::…` usage in PHP and Blade, including child keys under a parent array — [Config keys](Config-Keys.md#ctrlclick) |
 
 ### Route files
 
-In a file under `routes/`, Ctrl+click on a route's name (`->name('orders.show')`) or on its URI (`'/orders/{order}'`) opens the controller method the route points to (`[OrderController::class, 'show']`, or `__invoke` for an invokable controller).
+In a file under `routes/` (or `Modules/<Module>/Routes/` when `nwidart/laravel-modules` is installed), Ctrl+click on a route's name (`->name('orders.show')`), on its URI (`'/orders/{order}'`), or on its action string opens the target controller class or method (`[OrderController::class, 'show']`, `'OrderController@show'`, `'Sub\OrderController@show'` under `Route::namespace(...)`, `Route::group(['namespace' => …])`, or a module's `RouteServiceProvider::$moduleNamespace`, `['uses' => '…']`, `Route::controller(…)->group(…)`, `Route::resource('…', 'Controller')`, or `__invoke` for an invokable controller). On `'Controller@method'`, clicking before `@` opens the class declaration and clicking `@method` opens the method (walking parent controllers inside the project when inherited).
 
 ### Container-resolved method calls
 

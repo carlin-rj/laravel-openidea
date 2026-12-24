@@ -48,16 +48,21 @@ In a route definition, the method name next to a controller class completes with
 ```php
 Route::get('/products', [ProductController::class, 'index']);
 Route::match(['get', 'post'], '/search', [ProductController::class, 'search']);
+Route::post('/orders', 'Admin\OrderController@store');
+Route::controller(ProductController::class)->group(function () {
+    Route::get('/products/{product}', 'show');
+});
 $url = action([ProductController::class, 'show'], $product);
 ```
 
 | Call | Argument |
 | --- | --- |
-| `Route::get`, `post`, `put`, `patch`, `delete`, `options`, `any` (static or chained, such as `Route::middleware('auth')->get(…)`) | 2nd |
+| `Route::get`, `post`, `put`, `patch`, `delete`, `options`, `any`, `fallback` (static or chained, such as `Route::middleware('auth')->get(…)`) | 2nd (or 1st on `fallback` / inside `Route::controller(…)->group(…)`) |
 | `Route::match` | 3rd |
+| `Route::resource`, `Route::apiResource` | 2nd (`Controller::class` or `'Controller'`) |
 | `action([Controller::class, '…'])` | 1st |
 
-The class is the one written as `Controller::class` in the same array. The list comes from every class in an `app/**/Controllers/` folder: its public methods that don't start with `__`, plus `__invoke`. Each suggestion shows `Controller::method()`, and Ctrl+click opens the method.
+The class comes from `Controller::class` or a string action (`'Controller@method'`, `'Sub\Controller@method'`, `['uses' => '…']`, composed with enclosing `Route::namespace(...)` / `Route::group(['namespace' => …])`). When multiple controllers share a short name, the resolved namespace narrows the target; Ctrl+click also follows inherited methods on parent controllers inside the project.
 
 ## What you see
 
@@ -132,7 +137,8 @@ When `bootstrap/cache/routes-v7.php` exists (after `php artisan route:cache`), i
 | A route name in any of the calls above | The name in its route file (the `->name('…')` or `'as' => '…'` string), or the resource name for resource routes |
 | A Folio page name | The `name('…')` string in the page |
 | A name that only the route cache has | The route's line in `bootstrap/cache/routes-v7.php` |
-| A route's name or URI string inside a file in `routes/` | The controller method the route calls (`[Controller::class, 'method']`, or `__invoke` for `Controller::class`) |
+| A route's name or URI string inside a file in `routes/` | The controller method the route calls (`[Controller::class, 'method']`, `'Controller@method'`, or `__invoke` for `Controller::class` / invokable string) |
+| An action string (`'Controller@method'`, `'Controller'` in `Route::resource()`, or a method inside `Route::controller(…)->group(…)`) | The controller class (when clicking before `@` or on a resource string controller) or method (walking parent controllers inside the project) |
 | The method name in `[Controller::class, 'method']` or `action([…])` | That method |
 
 ## Gutter icons

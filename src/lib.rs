@@ -95,9 +95,9 @@ const WATCHED: [&str; 15] = [
     "bootstrap/app.php",
     "bootstrap/providers.php",
     "bootstrap/cache/routes-v7.php",
-    "modules_statuses.json",
     "composer.lock",
     "vendor/composer/installed.json",
+    "modules_statuses.json",
     ".env",
     ".env.example",
 ];
@@ -143,13 +143,14 @@ pub struct Laravel {
     files: BTreeMap<String, projectfiles::Store>,
     stamps: BTreeMap<String, Option<(u64, Option<u64>)>>,
     statuses: BTreeMap<String, String>,
+    modules: BTreeMap<String, Vec<modules::Module>>,
 }
 
 const EVENT_SLICE: std::time::Duration = std::time::Duration::from_millis(120);
 const WARM_SLICE: std::time::Duration = std::time::Duration::from_millis(250);
 const REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_millis(350);
 const COLD_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
-const PROVIDER_SLICE: std::time::Duration = std::time::Duration::from_millis(60);
+const PROVIDER_SLICE: std::time::Duration = std::time::Duration::from_millis(15);
 pub(crate) const VIEW_SLICE: std::time::Duration = std::time::Duration::from_millis(350);
 
 fn kebab(name: &str) -> String {
@@ -450,7 +451,7 @@ impl Laravel {
         self.files.get(root).is_some_and(projectfiles::Store::ready)
     }
 
-    fn laravel_project(&mut self, path: &str) -> Option<(Project, String)> {
+    pub(crate) fn laravel_project_fast(&mut self, path: &str) -> Option<(Project, String)> {
         let project = project_of(path)?;
         let root = project.root().ok()?;
         let laravel = match self.projects.get(&root) {
@@ -464,11 +465,16 @@ impl Laravel {
                 known
             }
         };
-        if laravel && !self.cache.has_framework(&root) {
+        laravel.then_some((project, root))
+    }
+
+    fn laravel_project(&mut self, path: &str) -> Option<(Project, String)> {
+        let (project, root) = self.laravel_project_fast(path)?;
+        if !self.cache.has_framework(&root) {
             let _task = host::begin_task("Indexing the Laravel project", false);
             self.warm_up(&project, &root, COLD_BUDGET);
         }
-        laravel.then_some((project, root))
+        Some((project, root))
     }
 
     fn index_in_background(&mut self, path: &str) {
@@ -548,6 +554,7 @@ impl Laravel {
         self.files.clear();
         self.originals.clear();
         self.live.clear();
+        self.modules.clear();
         self.cache.clear();
     }
 
@@ -581,6 +588,7 @@ impl Laravel {
         }
         self.reindex_usages(&project, &root, path);
         self.forget_commands(&root, path);
+        self.invalidate_modules(&root, path);
         self.cache.invalidate(&root, path);
         if path.replace('\\', "/").contains("/tests/") {
             self.pest.remove(&root);
@@ -607,6 +615,47 @@ impl Laravel {
         );
         if packages || rel_path.starts_with("app/") && rel_path.ends_with(".php") {
             self.commands.remove(root);
+        }
+    }
+
+    pub(crate) fn modules_for(&mut self, project: &Project, root: &str) -> &[modules::Module] {
+        self.modules
+            .entry(root.to_owned())
+            .or_insert_with(|| modules::discover(project, root))
+    }
+
+    pub(crate) fn module_route_namespace(
+        &self,
+        project: &Project,
+        root: &str,
+        own: &str,
+    ) -> Option<String> {
+        let (mod_root, fallback) = modules::route_file_source(own)?;
+        if let Some(ns) = self
+            .modules
+            .get(root)
+            .and_then(|mods| modules::namespace_for_route_file(own, mods))
+        {
+            return Some(ns);
+        }
+        let provider = format!("{mod_root}/Providers/RouteServiceProvider.php");
+        let name = mod_root.strip_prefix("Modules/").unwrap_or("");
+        Some(
+            project
+                .read_file(&provider)
+                .ok()
+                .map(|text| modules::parse_module_namespace(&text, name))
+                .unwrap_or(fallback),
+        )
+    }
+
+    fn invalidate_modules(&mut self, root: &str, path: &str) {
+        let rel_path = project::rel(root, path).replace('\\', "/");
+        if matches!(rel_path.as_str(), "modules_statuses.json" | "composer.json")
+            || (rel_path.starts_with("Modules/")
+                && rel_path.ends_with("/Providers/RouteServiceProvider.php"))
+        {
+            self.modules.remove(root);
         }
     }
 
@@ -817,29 +866,320 @@ impl Laravel {
         }
     }
 
+    fn psr4_map(&self, project: &Project) -> Vec<(String, String)> {
+        let composer = project.read_file("composer.json").unwrap_or_default();
+        let mut map = casts::psr4(&composer);
+        if !map.iter().any(|(ns, _)| ns == "App\\") {
+            map.push(("App\\".to_owned(), "app/".to_owned()));
+        }
+        if composer.contains("nwidart/laravel-modules")
+            && !map.iter().any(|(ns, _)| ns == "Modules\\")
+        {
+            map.push(("Modules\\".to_owned(), "Modules/".to_owned()));
+        }
+        map
+    }
+
+    fn controller_rel_path(psr4: &[(String, String)], fqn: &str) -> Option<String> {
+        let clean = fqn.trim_start_matches('\\');
+        psr4.iter().find_map(|(ns, dir)| {
+            let rest = clean.strip_prefix(ns.as_str())?;
+            Some(format!(
+                "{}/{}.php",
+                dir.trim_end_matches('/'),
+                rest.replace('\\', "/")
+            ))
+        })
+    }
+
+    fn controller_class_location(
+        &self,
+        project: &Project,
+        root: &str,
+        rel_path: &str,
+    ) -> Option<Location> {
+        let src = project.read_file(rel_path).ok()?;
+        let cls = index::parse_class(&src)?;
+        let lines = Lines::new(&src);
+        Some(Location {
+            path: project::join(root, rel_path),
+            range: lines.range(&src, cls.start, cls.end),
+        })
+    }
+
+    fn inherited_controller_method(
+        &self,
+        project: &Project,
+        root: &str,
+        psr4: &[(String, String)],
+        fqn: &str,
+        method: &str,
+    ) -> Option<Location> {
+        let mut cur_fqn = fqn.trim_start_matches('\\').to_owned();
+        for _ in 0..5 {
+            let rel_path = Self::controller_rel_path(psr4, &cur_fqn)?;
+            let src = project.read_file(&rel_path).ok()?;
+            let cls = index::parse_class(&src)?;
+            if let Some(m) = cls
+                .methods
+                .iter()
+                .find(|m| m.name.eq_ignore_ascii_case(method))
+            {
+                let lines = Lines::new(&src);
+                return Some(Location {
+                    path: project::join(root, &rel_path),
+                    range: lines.range(&src, m.start, m.end),
+                });
+            }
+            let parent = cls.extends?;
+            let (ns, imports) = indexer::imports(&src);
+            let ns = if ns.is_empty() {
+                cur_fqn
+                    .rsplit_once('\\')
+                    .map(|(n, _)| n.to_owned())
+                    .unwrap_or_default()
+            } else {
+                ns
+            };
+            cur_fqn = indexer::resolve(&parent, &ns, &imports);
+        }
+        None
+    }
+
+    fn routes_in(
+        &mut self,
+        project: &Project,
+        root: &str,
+        path: &str,
+        text: &str,
+    ) -> Vec<index::routes::Route> {
+        let own = project::rel(root, path).replace('\\', "/");
+        if modules::route_file_source(&own).is_some()
+            && let Some(ns) =
+                modules::namespace_for_route_file(&own, self.modules_for(project, root))
+        {
+            return index::parse_routes_with_root(text, &ns);
+        }
+        index::parse_routes(text)
+    }
+
+    fn module_controller_namespace(
+        &self,
+        project: &Project,
+        root: &str,
+        own: &str,
+        mod_root: &str,
+        fallback: String,
+    ) -> String {
+        if let Some(m) = self
+            .modules
+            .get(root)
+            .and_then(|mods| modules::module_for_controller(own, mods))
+        {
+            return m.namespace.clone();
+        }
+        let provider = format!("{mod_root}/Providers/RouteServiceProvider.php");
+        let name = mod_root.strip_prefix("Modules/").unwrap_or("");
+        project
+            .read_file(&provider)
+            .ok()
+            .map(|text| modules::parse_module_namespace(&text, name))
+            .unwrap_or(fallback)
+    }
+
+    fn controller_method_routes(
+        &self,
+        project: &Project,
+        root: &str,
+        path: &str,
+        text: &str,
+        cursor: usize,
+    ) -> Vec<Location> {
+        let own = project::rel(root, path).replace('\\', "/");
+        let (glob, root_ns) =
+            if let Some((mod_root, fallback)) = modules::controller_route_source(&own) {
+                let ns = self.module_controller_namespace(project, root, &own, &mod_root, fallback);
+                (format!("{mod_root}/Routes/**/*.php"), ns)
+            } else if own.starts_with("app/Http/Controllers/") {
+                (
+                    "routes/**/*.php".to_owned(),
+                    index::routes::APP_CONTROLLERS.to_owned(),
+                )
+            } else {
+                return Vec::new();
+            };
+        let Some(cls) = parse_class(text) else {
+            return Vec::new();
+        };
+        let Some(method) = cls.methods.iter().find(|m| {
+            m.public
+                && !m.name.starts_with("__")
+                && m.start <= cursor
+                && cursor <= m.start + m.name.len()
+        }) else {
+            return Vec::new();
+        };
+        let (ns, _) = indexer::imports(text);
+        let fqn = if ns.is_empty() {
+            cls.name.clone()
+        } else {
+            format!("{ns}\\{}", cls.name)
+        };
+        let mut out = Vec::new();
+        for route_path in project::find(project, root, &glob, 500) {
+            let Ok(src) = project.read_file(&route_path) else {
+                continue;
+            };
+            let lines = Lines::new(&src);
+            for route in index::parse_routes_with_root(&src, &root_ns) {
+                let Some((rclass, rmethod)) = &route.action else {
+                    continue;
+                };
+                if !rmethod.eq_ignore_ascii_case(&method.name) {
+                    continue;
+                }
+                let class_matches = match route.class_fqn.as_deref() {
+                    Some(rfqn) if rfqn.contains('\\') => {
+                        rfqn.trim_start_matches('\\').eq_ignore_ascii_case(&fqn)
+                    }
+                    Some(rfqn) => rfqn.eq_ignore_ascii_case(&cls.name),
+                    None => rclass.eq_ignore_ascii_case(&cls.name),
+                };
+                if !class_matches {
+                    continue;
+                }
+                let (s, e) = route.uri.unwrap_or((route.start, route.end));
+                let loc = Location {
+                    path: route_path.clone(),
+                    range: lines.range(&src, s, e),
+                };
+                if !out.contains(&loc) {
+                    out.push(loc);
+                }
+            }
+        }
+        out
+    }
+
     fn route_targets(
         &mut self,
         project: &Project,
         root: &str,
+        path: &str,
         text: &str,
         cursor: usize,
     ) -> Vec<Location> {
         let controllers = self.cache.get(RefKind::Controller, project, root);
-        index::parse_routes(text)
-            .into_iter()
-            .filter(|r| {
-                (r.start..=r.end).contains(&cursor)
-                    || r.uri.is_some_and(|(s, e)| (s..=e).contains(&cursor))
-            })
-            .filter_map(|r| r.action)
-            .filter_map(|(class, method)| {
+        let psr4 = self.psr4_map(project);
+        let span_hits = |start: usize, end: usize| -> bool {
+            let quoted = start
+                .checked_sub(1)
+                .and_then(|i| text.as_bytes().get(i))
+                .is_some_and(|b| matches!(b, b'\'' | b'"'));
+            let from = start - usize::from(quoted);
+            (from..=end).contains(&cursor)
+        };
+        let mut out = Vec::new();
+        for r in self.routes_in(project, root, path, text) {
+            let on_name = (r.start..=r.end).contains(&cursor);
+            let on_uri = r.uri.is_some_and(|(s, e)| (s..=e).contains(&cursor));
+            let on_action = r.action_span.is_some_and(|(s, e)| span_hits(s, e));
+            if !on_name && !on_uri && !on_action {
+                continue;
+            }
+            let Some((class, method)) = r.action else {
+                continue;
+            };
+            let class_only = on_action
+                && r.action_span.is_some_and(|(s, e)| {
+                    if let Some(raw) = text.get(s..e)
+                        && let Some(at) = raw.find('@')
+                    {
+                        cursor < s + at
+                    } else {
+                        r.detail
+                            .as_deref()
+                            .is_some_and(|d| d.starts_with("resource "))
+                    }
+                });
+            let expected_rel = r
+                .class_fqn
+                .as_deref()
+                .and_then(|f| Self::controller_rel_path(&psr4, f));
+            let fqn_suffix = r
+                .class_fqn
+                .as_deref()
+                .map(|f| format!("/{}.php", f.trim_start_matches('\\').replace('\\', "/")));
+            let path_matches = |loc_path: &str| -> bool {
+                let rel_p = project::rel(root, loc_path).replace('\\', "/");
+                if let Some(ref exp) = expected_rel
+                    && rel_p.eq_ignore_ascii_case(exp)
+                {
+                    return true;
+                }
+                if let Some(ref suf) = fqn_suffix {
+                    let lower_suf = suf.to_ascii_lowercase();
+                    let lower_rel = rel_p.to_ascii_lowercase();
+                    if lower_rel.ends_with(&lower_suf)
+                        || format!("/{lower_rel}").ends_with(&lower_suf)
+                    {
+                        return true;
+                    }
+                }
+                false
+            };
+
+            let target = if class_only {
+                expected_rel
+                    .as_deref()
+                    .and_then(|rel_p| self.controller_class_location(project, root, rel_p))
+                    .or_else(|| {
+                        let key_prefix = format!("{class}.");
+                        let matched = controllers
+                            .iter()
+                            .find(|e| {
+                                e.key.starts_with(&key_prefix) && path_matches(&e.location.path)
+                            })
+                            .or_else(|| {
+                                controllers.iter().find(|e| e.key.starts_with(&key_prefix))
+                            })?;
+                        let rel_p = project::rel(root, &matched.location.path).replace('\\', "/");
+                        self.controller_class_location(project, root, &rel_p)
+                    })
+            } else {
                 let key = format!("{class}.{method}");
+                let has_fqn_file = expected_rel
+                    .as_deref()
+                    .is_some_and(|rel_p| project.read_file(rel_p).is_ok());
                 controllers
                     .iter()
-                    .find(|e| e.key == key)
+                    .find(|e| {
+                        e.key == key && (r.class_fqn.is_none() || path_matches(&e.location.path))
+                    })
                     .map(|e| e.location.clone())
-            })
-            .collect()
+                    .or_else(|| {
+                        r.class_fqn.as_deref().and_then(|fqn| {
+                            self.inherited_controller_method(project, root, &psr4, fqn, &method)
+                        })
+                    })
+                    .or_else(|| {
+                        (!has_fqn_file)
+                            .then(|| {
+                                controllers
+                                    .iter()
+                                    .find(|e| e.key == key)
+                                    .map(|e| e.location.clone())
+                            })
+                            .flatten()
+                    })
+            };
+            if let Some(loc) = target
+                && !out.contains(&loc)
+            {
+                out.push(loc);
+            }
+        }
+        out
     }
 
     fn model_of(
@@ -2762,13 +3102,33 @@ impl Providers for Laravel {
     }
 
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
-        let Some((project, root)) = self.laravel_project(&doc.path) else {
+        let Some((project, root)) = self.laravel_project_fast(&doc.path) else {
             return Vec::new();
         };
-        self.unreported_changes(&project, &root);
         let Some(cursor) = offset(&doc.text, at) else {
             return Vec::new();
         };
+        let own = project::rel(&root, &doc.path).replace('\\', "/");
+        if !is_blade(&doc.path) {
+            let routes =
+                self.controller_method_routes(&project, &root, &doc.path, &doc.text, cursor);
+            if !routes.is_empty() {
+                return routes;
+            }
+            // Resolve route string actions before warm_up: indexing all module routes
+            // inside a cold warm-up slice can exhaust the WASM fuel budget and abort.
+            if own.starts_with("routes/") || modules::route_file_source(&own).is_some() {
+                let targets = self.route_targets(&project, &root, &doc.path, &doc.text, cursor);
+                if !targets.is_empty() {
+                    return targets;
+                }
+            }
+        }
+        if !self.cache.has_framework(&root) {
+            let _task = host::begin_task("Indexing the Laravel project", false);
+            self.warm_up(&project, &root, COLD_BUDGET);
+        }
+        self.unreported_changes(&project, &root);
         if is_env_file(&doc.path) {
             let line_start = doc.text[..cursor].rfind('\n').map_or(0, |i| i + 1);
             let line = &doc.text[line_start..];
@@ -2835,15 +3195,6 @@ impl Providers for Laravel {
             && let Some(found) = self.scope_call_definition(&project, &root, doc, cursor)
         {
             return found;
-        }
-        if project::rel(&root, &doc.path)
-            .replace('\\', "/")
-            .starts_with("routes/")
-        {
-            let targets = self.route_targets(&project, &root, &doc.text, cursor);
-            if !targets.is_empty() {
-                return targets;
-            }
         }
         let blade = is_blade(&doc.path);
         if php::arg_at(&doc.text, blade, cursor).is_none()
@@ -4644,6 +4995,109 @@ Post::where('');
             at(relation_text, "author", 1),
         );
         assert_eq!(rel_def[0].path, "/project/app/Models/Post.php");
+    }
+
+    #[test]
+    fn route_string_actions_navigate_with_namespaces_and_inheritance() {
+        let host = setup();
+        host.add_file(
+            "app/Http/Controllers/BaseController.php",
+            "<?php\nnamespace App\\Http\\Controllers;\n\nclass BaseController\n{\n    public function shared() {}\n}\n",
+        );
+        host.add_file(
+            "app/Http/Controllers/Admin/OrderController.php",
+            "<?php\nnamespace App\\Http\\Controllers\\Admin;\n\nuse App\\Http\\Controllers\\BaseController;\n\nclass OrderController extends BaseController\n{\n    public function index() {}\n}\n",
+        );
+        host.add_file(
+            "app/Http/Controllers/Api/OrderController.php",
+            "<?php\nnamespace App\\Http\\Controllers\\Api;\n\nclass OrderController\n{\n    public function index() {}\n}\n",
+        );
+        host.add_file(
+            "app/Http/Controllers/Billing/InvoiceController.php",
+            "<?php\nnamespace App\\Http\\Controllers\\Billing;\n\nclass InvoiceController\n{\n    public function index() {}\n}\n",
+        );
+        let route_text = r#"<?php
+use App\Http\Controllers\Api\OrderController as ApiOrderController;
+
+Route::namespace('Admin')->group(function () {
+    Route::get('/admin-orders', 'OrderController@index');
+    Route::get('/admin-shared', 'OrderController@shared');
+});
+Route::get('/api-orders', 'Api\OrderController@index');
+Route::group(['namespace' => 'Billing'], function () {
+    Route::resource('invoices', 'InvoiceController');
+});
+Route::controller(ApiOrderController::class)->group(function () {
+    Route::get('/ctrl-orders', 'index');
+});
+"#;
+        let routes_doc = doc("routes/api.php", route_text);
+        let mut plugin = Laravel::default();
+
+        let admin_class =
+            plugin.definition(&routes_doc, at(route_text, "OrderController@index", 3));
+        assert_eq!(admin_class.len(), 1);
+        assert_eq!(
+            (
+                admin_class[0].path.as_str(),
+                admin_class[0].range.start.line
+            ),
+            ("/project/app/Http/Controllers/Admin/OrderController.php", 5)
+        );
+
+        let admin_method =
+            plugin.definition(&routes_doc, at(route_text, "OrderController@index'", 17));
+        assert_eq!(admin_method.len(), 1);
+        assert_eq!(
+            (
+                admin_method[0].path.as_str(),
+                admin_method[0].range.start.line
+            ),
+            ("/project/app/Http/Controllers/Admin/OrderController.php", 7)
+        );
+
+        let inherited =
+            plugin.definition(&routes_doc, at(route_text, "OrderController@shared", 17));
+        assert_eq!(inherited.len(), 1);
+        assert_eq!(
+            (inherited[0].path.as_str(), inherited[0].range.start.line),
+            ("/project/app/Http/Controllers/BaseController.php", 5)
+        );
+
+        let api_method = plugin.definition(
+            &routes_doc,
+            at(route_text, "Api\\OrderController@index", 20),
+        );
+        assert_eq!(api_method.len(), 1);
+        assert_eq!(
+            (api_method[0].path.as_str(), api_method[0].range.start.line),
+            ("/project/app/Http/Controllers/Api/OrderController.php", 5)
+        );
+
+        let resource_ctrl =
+            plugin.definition(&routes_doc, at(route_text, "'InvoiceController'", 3));
+        assert_eq!(resource_ctrl.len(), 1);
+        assert_eq!(
+            (
+                resource_ctrl[0].path.as_str(),
+                resource_ctrl[0].range.start.line
+            ),
+            (
+                "/project/app/Http/Controllers/Billing/InvoiceController.php",
+                3
+            )
+        );
+
+        let grouped_ctrl =
+            plugin.definition(&routes_doc, at(route_text, "'/ctrl-orders', 'index'", 18));
+        assert_eq!(grouped_ctrl.len(), 1);
+        assert_eq!(
+            (
+                grouped_ctrl[0].path.as_str(),
+                grouped_ctrl[0].range.start.line
+            ),
+            ("/project/app/Http/Controllers/Api/OrderController.php", 5)
+        );
     }
 
     #[test]
@@ -6456,5 +6910,147 @@ return [
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, "/project/app/Services/OrderService.php");
         assert_eq!(found[0].range.start.line, 4);
+    }
+
+    #[test]
+    fn module_routes_and_controllers_navigate_both_ways() {
+        use openidea_plugin::indexing::{Document as IndexDoc, DocumentIndexer};
+
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require": {"laravel/framework": "^11.0", "nwidart/laravel-modules": "^10.0"}, "autoload": {"psr-4": {"App\\": "app/", "Modules\\": "Modules/"}}}"#,
+        );
+        host.add_file(
+            "modules_statuses.json",
+            r#"{"Billing": true, "Legacy": false}"#,
+        );
+        host.add_file(
+            "Modules/Billing/Providers/RouteServiceProvider.php",
+            "<?php\nnamespace Modules\\Billing\\Providers;\nclass RouteServiceProvider {\n    protected $moduleNamespace = 'Modules\\\\Billing\\\\Http\\\\Controllers';\n}\n",
+        );
+        let route_src = "<?php\nuse Illuminate\\Support\\Facades\\Route;\nuse Modules\\Billing\\Http\\Controllers\\InvoiceController;\n\nRoute::post('billing/invoices/list', 'InvoiceController@list');\nRoute::get('billing/invoices/{id}', [InvoiceController::class, 'show']);\n";
+        let ctrl_src = "<?php\nnamespace Modules\\Billing\\Http\\Controllers;\n\nuse Illuminate\\Http\\Request;\n\nclass InvoiceController\n{\n    public function list(Request $request)\n    {\n        return [];\n    }\n\n    public function show()\n    {\n        return [];\n    }\n}\n";
+        host.add_file("Modules/Billing/Routes/api.php", route_src);
+        host.add_file(
+            "Modules/Billing/Http/Controllers/InvoiceController.php",
+            ctrl_src,
+        );
+        host.add_file("vendor/example/pkg/Foo.php", "<?php\nclass Foo {}\n");
+
+        let mut plugin = Laravel::default();
+
+        // Route string action -> controller class (before @) and method (after @).
+        let class_pos = at(route_src, "InvoiceController@list", 4);
+        let class_locs =
+            plugin.definition(&doc("Modules/Billing/Routes/api.php", route_src), class_pos);
+        assert_eq!(class_locs.len(), 1);
+        assert_eq!(
+            class_locs[0].path,
+            "/project/Modules/Billing/Http/Controllers/InvoiceController.php"
+        );
+        assert_eq!(class_locs[0].range.start.line, 5);
+
+        let method_pos = at(route_src, "@list", 2);
+        let method_locs = plugin.definition(
+            &doc("Modules/Billing/Routes/api.php", route_src),
+            method_pos,
+        );
+        assert_eq!(method_locs.len(), 1);
+        assert_eq!(
+            method_locs[0].path,
+            "/project/Modules/Billing/Http/Controllers/InvoiceController.php"
+        );
+        assert_eq!(method_locs[0].range.start.line, 7);
+
+        // Controller method name -> route URI, without hijacking parameter types.
+        let ctrl_method_pos = at(ctrl_src, "list(", 2);
+        let route_locs = plugin.definition(
+            &doc(
+                "Modules/Billing/Http/Controllers/InvoiceController.php",
+                ctrl_src,
+            ),
+            ctrl_method_pos,
+        );
+        assert_eq!(route_locs.len(), 1);
+        assert_eq!(
+            route_locs[0].path,
+            "/project/Modules/Billing/Routes/api.php"
+        );
+        assert_eq!(route_locs[0].range.start.line, 4);
+
+        let param_pos = at(ctrl_src, "Request $request", 2);
+        assert!(
+            plugin
+                .definition(
+                    &doc(
+                        "Modules/Billing/Http/Controllers/InvoiceController.php",
+                        ctrl_src
+                    ),
+                    param_pos,
+                )
+                .is_empty(),
+            "controller parameter type must not be hijacked to route file"
+        );
+
+        // No duplicate LineMarker alongside the Related gutter icon.
+        assert!(
+            plugin
+                .line_markers(&doc(
+                    "Modules/Billing/Http/Controllers/InvoiceController.php",
+                    ctrl_src
+                ))
+                .is_empty()
+        );
+
+        // DocumentIndexer emits Related markers/definitions AND laravel-action# definitions/references.
+        let ctrl_edges = DocumentIndexer::index(
+            &mut plugin,
+            &IndexDoc {
+                path: "/project/Modules/Billing/Http/Controllers/InvoiceController.php".into(),
+                text: ctrl_src.into(),
+                symbols: Vec::new(),
+            },
+        );
+        let route_edges = DocumentIndexer::index(
+            &mut plugin,
+            &IndexDoc {
+                path: "/project/Modules/Billing/Routes/api.php".into(),
+                text: route_src.into(),
+                symbols: Vec::new(),
+            },
+        );
+        let list_related = "laravel-related#action:Modules\\Billing\\Http\\Controllers\\InvoiceController@list|routes";
+        let list_action =
+            "laravel-action#Modules\\Billing\\Http\\Controllers\\InvoiceController@list";
+        let show_action =
+            "laravel-action#Modules\\Billing\\Http\\Controllers\\InvoiceController@show";
+
+        assert!(ctrl_edges.markers.iter().any(|a| a.key == list_related));
+        assert!(
+            route_edges
+                .definitions
+                .iter()
+                .any(|a| a.key == list_related)
+        );
+
+        assert!(ctrl_edges.definitions.iter().any(|a| a.key == list_action));
+        assert!(!ctrl_edges.references.iter().any(|a| a.key == list_action));
+        assert!(route_edges.references.iter().any(|a| a.key == list_action));
+        assert!(route_edges.references.iter().any(|a| a.key == show_action));
+        assert!(!route_edges.definitions.iter().any(|a| a.key == list_action));
+
+        // Non-config vendor files are skipped immediately by DocumentIndexer.
+        let vendor_edges = DocumentIndexer::index(
+            &mut plugin,
+            &IndexDoc {
+                path: "/project/vendor/example/pkg/Foo.php".into(),
+                text: "<?php\nclass Foo {}\n".into(),
+                symbols: Vec::new(),
+            },
+        );
+        assert!(vendor_edges.definitions.is_empty());
+        assert!(vendor_edges.references.is_empty());
+        assert!(vendor_edges.markers.is_empty());
     }
 }
