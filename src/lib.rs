@@ -3853,7 +3853,10 @@ impl openidea_plugin::Plugin for Laravel {
                     if let Some(project) = project_of(path)
                         && let Ok(root) = project.root()
                     {
-                        if path.replace('\\', "/").ends_with("/config/auth.php") {
+                        let norm = path.replace('\\', "/");
+                        if norm.ends_with("/config/auth.php")
+                            || (norm.contains("/Providers/") && norm.ends_with("Provider.php"))
+                        {
                             self.helpers_synced.remove(&root);
                             self.sync_helpers(&project);
                         }

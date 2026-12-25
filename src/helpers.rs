@@ -263,8 +263,244 @@ pub fn user_model(auth_config: &str) -> String {
     .unwrap_or_else(|| "App\\Models\\User".into())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroStub {
+    pub target_fqn: String,
+    pub method: String,
+    pub signature: String,
+    pub mixin_fqn: Option<String>,
+}
+
+fn common_macro_target(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Builder" => "Illuminate\\Database\\Eloquent\\Builder",
+        "Collection" => "Illuminate\\Support\\Collection",
+        "Str" => "Illuminate\\Support\\Str",
+        "Stringable" => "Illuminate\\Support\\Stringable",
+        "Arr" => "Illuminate\\Support\\Arr",
+        "Request" => "Illuminate\\Http\\Request",
+        "Response" => "Illuminate\\Support\\Facades\\Response",
+        "Route" => "Illuminate\\Routing\\Route",
+        "Router" => "Illuminate\\Routing\\Router",
+        "Blueprint" => "Illuminate\\Database\\Schema\\Blueprint",
+        "Carbon" => "Illuminate\\Support\\Carbon",
+        "Http" => "Illuminate\\Http\\Client\\PendingRequest",
+        _ => return None,
+    })
+}
+
+fn valid_php_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn closure_signature(text: &str, tokens: &[php::Token], start_idx: usize) -> Option<String> {
+    let kw = match &tokens.get(start_idx)?.kind {
+        php::Kind::Ident(w)
+            if w.eq_ignore_ascii_case("function") || w.eq_ignore_ascii_case("fn") =>
+        {
+            w
+        }
+        php::Kind::Ident(w) if w.eq_ignore_ascii_case("static") => {
+            return closure_signature(text, tokens, start_idx + 1);
+        }
+        _ => return None,
+    };
+    let open = start_idx + 1;
+    if tokens.get(open)?.kind != php::Kind::Open('(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut close = None;
+    for (k, t) in tokens.iter().enumerate().skip(open) {
+        match t.kind {
+            php::Kind::Open('(') => depth += 1,
+            php::Kind::Close(')') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close = Some(k);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let params = text[tokens[open].end..tokens[close].start]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut ret = None;
+    let mut k = close + 1;
+    while k < tokens.len() {
+        match &tokens[k].kind {
+            php::Kind::Colon => {
+                let mut end = k + 1;
+                while end < tokens.len() {
+                    let stop = matches!(
+                        tokens[end].kind,
+                        php::Kind::Open('{') | php::Kind::DoubleArrow | php::Kind::Semicolon
+                    ) || (kw.eq_ignore_ascii_case("function")
+                        && matches!(&tokens[end].kind, php::Kind::Ident(w) if w.eq_ignore_ascii_case("use")));
+                    if stop {
+                        break;
+                    }
+                    end += 1;
+                }
+                if end > k + 1 {
+                    let raw = text[tokens[k + 1].start..tokens[end - 1].end].trim();
+                    if !raw.is_empty() {
+                        ret = Some(raw.to_owned());
+                    }
+                }
+                break;
+            }
+            php::Kind::Open('{') | php::Kind::DoubleArrow | php::Kind::Comma => break,
+            _ => k += 1,
+        }
+    }
+    Some(match ret {
+        Some(r) => format!("{r} ({{name}})({params})"),
+        None => format!("mixed ({{name}})({params})"),
+    })
+}
+
+pub fn scan_macros(project: &Project, root: &str) -> Vec<MacroStub> {
+    let mut paths = find(project, root, "app/Providers/**/*.php", 200);
+    paths.extend(crate::modules::find_in_enabled(
+        project,
+        root,
+        "Providers/**/*.php",
+        200,
+    ));
+    paths.extend(crate::modules::find_in_enabled(
+        project,
+        root,
+        "app/Providers/**/*.php",
+        200,
+    ));
+    paths.sort();
+    paths.dedup();
+    paths.truncate(200);
+
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        let Ok(text) = crate::project::read_listed(project, &path) else {
+            continue;
+        };
+        if !text.contains("::macro(") && !text.contains("::mixin(") {
+            continue;
+        }
+        let (ns, imports) = crate::indexer::imports(&text);
+        let tokens = php::tokenize(&text, 0, text.len());
+        for i in 0..tokens.len() {
+            let Some(php::Kind::Ident(method)) = tokens.get(i).map(|t| &t.kind) else {
+                continue;
+            };
+            if !(method.eq_ignore_ascii_case("macro") || method.eq_ignore_ascii_case("mixin"))
+                || tokens.get(i + 1).map(|t| &t.kind) != Some(&php::Kind::Open('('))
+                || i < 2
+                || tokens[i - 1].kind != php::Kind::DoubleColon
+            {
+                continue;
+            }
+            let Some(php::Kind::Ident(target_raw)) = tokens.get(i - 2).map(|t| &t.kind) else {
+                continue;
+            };
+            let target_fqn = if !target_raw.contains('\\')
+                && !imports.contains_key(target_raw)
+                && let Some(common) = common_macro_target(target_raw)
+            {
+                common.to_owned()
+            } else {
+                crate::indexer::resolve(target_raw, &ns, &imports)
+            };
+            let target_fqn = target_fqn.trim_start_matches('\\').to_owned();
+            if target_fqn.is_empty()
+                || !target_fqn
+                    .split('\\')
+                    .all(|seg| !seg.is_empty() && valid_php_ident(seg))
+            {
+                continue;
+            }
+            if method.eq_ignore_ascii_case("macro") {
+                let Some(php::Kind::Str { value: name, .. }) = tokens.get(i + 2).map(|t| &t.kind)
+                else {
+                    continue;
+                };
+                if !valid_php_ident(name) {
+                    continue;
+                }
+                let sig = if tokens.get(i + 3).map(|t| &t.kind) == Some(&php::Kind::Comma) {
+                    closure_signature(&text, &tokens, i + 4)
+                        .map(|tpl| tpl.replace("({name})", name))
+                        .unwrap_or_else(|| format!("mixed {name}(...$args)"))
+                } else {
+                    format!("mixed {name}(...$args)")
+                };
+                let key = format!("{target_fqn}::{name}");
+                if seen.insert(key) {
+                    out.push(MacroStub {
+                        target_fqn,
+                        method: name.clone(),
+                        signature: sig,
+                        mixin_fqn: None,
+                    });
+                }
+            } else {
+                let mixin_raw = match (
+                    tokens.get(i + 2).map(|t| &t.kind),
+                    tokens.get(i + 3).map(|t| &t.kind),
+                ) {
+                    (Some(php::Kind::Ident(kw)), Some(php::Kind::Ident(cls)))
+                        if kw.eq_ignore_ascii_case("new") =>
+                    {
+                        Some(cls.as_str())
+                    }
+                    (Some(php::Kind::Ident(cls)), Some(php::Kind::DoubleColon)) => {
+                        Some(cls.as_str())
+                    }
+                    _ => None,
+                };
+                let Some(raw) = mixin_raw else {
+                    continue;
+                };
+                let mixin_fqn = crate::indexer::resolve(raw, &ns, &imports)
+                    .trim_start_matches('\\')
+                    .to_owned();
+                if mixin_fqn.is_empty()
+                    || !mixin_fqn
+                        .split('\\')
+                        .all(|seg| !seg.is_empty() && valid_php_ident(seg))
+                {
+                    continue;
+                }
+                let key = format!("{target_fqn}@mixin:{mixin_fqn}");
+                if seen.insert(key) {
+                    out.push(MacroStub {
+                        target_fqn,
+                        method: String::new(),
+                        signature: String::new(),
+                        mixin_fqn: Some(mixin_fqn),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn stub(user_model: &str) -> String {
-    format!(
+    stub_for(user_model, &[])
+}
+
+pub fn stub_for(user_model: &str, macros: &[MacroStub]) -> String {
+    let mut out = format!(
         r#"<?php
 
 namespace OpenIdea\Stubs {{
@@ -328,6 +564,37 @@ namespace Illuminate\Contracts\Filesystem {{
     }}
 }}
 
+namespace Illuminate\Contracts\Cache {{
+    /**
+     * @mixin \Illuminate\Cache\Repository
+     * @method \Illuminate\Cache\TaggedCache tags(array|mixed $names)
+     * @method \Illuminate\Contracts\Cache\Lock lock(string $name, int $seconds = 0, string|null $owner = null)
+     * @method \Illuminate\Contracts\Cache\Lock restoreLock(string $name, string $owner)
+     * @method mixed flexible(string $key, array $ttl, callable $callback, array|null $lock = null, bool $alwaysDefer = false)
+     * @method \Illuminate\Cache\Repository memo(string|null $store = null)
+     * @method bool has(string $key)
+     * @method bool missing(string $key)
+     * @method mixed get(array|string $key, mixed $default = null)
+     * @method array many(array $keys)
+     * @method mixed pull(string $key, mixed $default = null)
+     * @method bool put(string $key, mixed $value, \DateTimeInterface|\DateInterval|int|null $ttl = null)
+     * @method bool putMany(array $values, \DateTimeInterface|\DateInterval|int|null $ttl = null)
+     * @method bool add(string $key, mixed $value, \DateTimeInterface|\DateInterval|int|null $ttl = null)
+     * @method int|bool increment(string $key, mixed $value = 1)
+     * @method int|bool decrement(string $key, mixed $value = 1)
+     * @method bool forever(string $key, mixed $value)
+     * @method mixed remember(string $key, \DateTimeInterface|\DateInterval|int|null $ttl, \Closure $callback)
+     * @method mixed sear(string $key, \Closure $callback)
+     * @method mixed rememberForever(string $key, \Closure $callback)
+     * @method bool forget(string $key)
+     * @method bool clear()
+     * @method \Illuminate\Contracts\Cache\Store getStore()
+     */
+    interface Repository
+    {{
+    }}
+}}
+
 namespace {{
     /**
      * @return ($guard is null ? \OpenIdea\Stubs\AuthManager|\Illuminate\Contracts\Auth\StatefulGuard : \Illuminate\Contracts\Auth\StatefulGuard)
@@ -337,7 +604,46 @@ namespace {{
     }}
 }}
 "#
-    )
+    );
+
+    let mut grouped: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+    for m in macros {
+        let entry = grouped.entry(m.target_fqn.clone()).or_default();
+        if let Some(mixin) = &m.mixin_fqn {
+            let tag = format!("@mixin \\{mixin}");
+            if !entry.0.contains(&tag) {
+                entry.0.push(tag);
+            }
+        } else if !m.signature.is_empty() {
+            let tag = format!("@method {}", m.signature);
+            if !entry.1.contains(&tag) {
+                entry.1.push(tag);
+            }
+        }
+    }
+    for (fqn, (mixins, methods)) in grouped {
+        if mixins.is_empty() && methods.is_empty() {
+            continue;
+        }
+        let (ns, short) = fqn.rsplit_once('\\').unwrap_or(("", fqn.as_str()));
+        let mut lines = Vec::new();
+        lines.extend(mixins);
+        lines.extend(methods);
+        let doc = lines
+            .into_iter()
+            .map(|l| format!("     * {l}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ns_header = if ns.is_empty() {
+            "namespace".to_owned()
+        } else {
+            format!("namespace {ns}")
+        };
+        out.push_str(&format!(
+            "\n{ns_header} {{\n    /**\n{doc}\n     */\n    class {short}\n    {{\n    }}\n}}\n"
+        ));
+    }
+    out
 }
 
 impl Laravel {
@@ -348,9 +654,9 @@ impl Laravel {
         let enabled = host::setting_bool("ideHelpers").unwrap_or(true);
         let current = project.read_file(STUB_PATH).ok();
         let wanted = if enabled {
-            stub(&user_model(
-                &project.read_file("config/auth.php").unwrap_or_default(),
-            ))
+            let model = user_model(&project.read_file("config/auth.php").unwrap_or_default());
+            let macros = scan_macros(project, &root);
+            stub_for(&model, &macros)
         } else {
             String::new()
         };
@@ -576,6 +882,51 @@ mod tests {
         assert!(stub.contains("namespace Illuminate\\Contracts\\Filesystem"));
         assert!(stub.contains("@mixin \\Illuminate\\Filesystem\\FilesystemAdapter"));
         assert!(stub.contains("@method string url(string $path)"));
+        assert!(stub.contains("namespace Illuminate\\Contracts\\Cache"));
+        assert!(stub.contains("@mixin \\Illuminate\\Cache\\Repository"));
         assert!(stub.starts_with("<?php\n"));
+    }
+
+    #[test]
+    fn scans_macros_and_mixins_into_ide_helper_stub() {
+        let host = openidea_plugin::mock::MockHost::install();
+        host.add_file(
+            "app/Providers/AppServiceProvider.php",
+            r#"<?php
+namespace App\Providers;
+
+use App\Macros\QueryMacros;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Str;
+
+class AppServiceProvider
+{
+    public function boot(): void
+    {
+        Str::macro('toYuan', fn (int $cents): string => number_format($cents / 100, 2));
+        Str::macro('toYuan', fn (int $cents): string => '');
+        Builder::mixin(new QueryMacros());
+        Builder::macro('whereActive', function (bool $active = true): static {
+            return $this;
+        });
+    }
+}
+"#,
+        );
+        let project = openidea_plugin::host::projects().unwrap().remove(0);
+        let macros = scan_macros(&project, "/project");
+        assert_eq!(macros.len(), 3, "{macros:?}");
+        let out = stub_for("App\\Models\\User", &macros);
+        assert!(out.contains("namespace Illuminate\\Support {"), "{out}");
+        assert!(out.contains("@method string toYuan(int $cents)"), "{out}");
+        assert!(
+            out.contains("namespace Illuminate\\Database\\Eloquent {"),
+            "{out}"
+        );
+        assert!(out.contains("@mixin \\App\\Macros\\QueryMacros"), "{out}");
+        assert!(
+            out.contains("@method static whereActive(bool $active = true)"),
+            "{out}"
+        );
     }
 }
