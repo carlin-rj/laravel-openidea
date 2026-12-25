@@ -1706,7 +1706,7 @@ impl Laravel {
                     i
                 }),
         );
-        if let Some((fqn, _, src)) = model_source {
+        if let Some((fqn, path, src)) = model_source {
             let mut push_field = |name: &str, detail: String, rank: &str| {
                 let lower = name.to_ascii_lowercase();
                 if seen_fields.contains(&lower) || seen_relations.contains(&lower) {
@@ -1725,11 +1725,27 @@ impl Laravel {
                     });
                 }
             };
+            if access.path.is_empty()
+                && let eloquent::Base::Var(var) = &access.base
+            {
+                for (attr, rel) in eloquent::query_aggregates(&doc.text, cursor, var) {
+                    push_field(&attr, format!("aggregate · {rel}"), "0");
+                }
+            }
             for (name, ty, _) in eloquent::phpdoc_properties(&src) {
                 push_field(&name, format!("{ty} · @property"), "1");
             }
             for (name, _) in eloquent::fillable_fields(&src) {
                 push_field(&name, format!("fillable · {model}"), "1");
+            }
+            for entry in
+                container::collect_model_accessors(project, root, &fqn, Some((&path, &src)))
+            {
+                push_field(
+                    &entry.key,
+                    entry.detail.unwrap_or_else(|| "accessor".to_owned()),
+                    "1",
+                );
             }
             for entry in container::ide_helper_model_columns(
                 project,
@@ -2235,6 +2251,18 @@ impl Laravel {
         )?;
         if many {
             return None;
+        }
+        if access.path.is_empty()
+            && let eloquent::Base::Var(var) = &access.base
+            && let Some((_, rel)) = eloquent::query_aggregates(&doc.text, cursor, var)
+                .into_iter()
+                .find(|(attr, _)| attr == &word)
+            && let Some((fqn, _, _)) = self.model_source(project, root, &doc.text, &model)
+            && let Some((_, _, _, loc)) = container::collect_model_relations(project, root, &fqn)
+                .into_iter()
+                .find(|(name, _, _, _)| name.eq_ignore_ascii_case(&rel))
+        {
+            return Some(vec![loc]);
         }
         let relation = self
             .cache
@@ -8309,5 +8337,80 @@ function query() {
             None,
         );
         assert!(labels(&got).contains(&"content"), "{:?}", labels(&got));
+    }
+
+    #[test]
+    fn accessors_and_with_count_aggregates_complete_and_jump() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Models/WorkOrder.php",
+            r#"<?php
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Casts\Attribute;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+class WorkOrder extends Model
+{
+    public function details(): HasMany
+    {
+        return $this->hasMany(WorkOrderDetail::class);
+    }
+
+    public function getStatusTextAttribute(): string
+    {
+        return '';
+    }
+
+    protected function fullTitle(): Attribute
+    {
+        return Attribute::make(get: fn () => '');
+    }
+}
+"#,
+        );
+        host.add_file(
+            "app/Models/WorkOrderDetail.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass WorkOrderDetail extends Model {}\n",
+        );
+        let src = r#"<?php
+use App\Models\WorkOrder;
+
+function show(int $id) {
+    $workOrder = WorkOrder::query()->withCount('details')->find($id);
+    echo $workOrder->status_text;
+    echo $workOrder->full_title;
+    echo $workOrder->details_count;
+    echo $workOrder->
+}
+"#;
+        let d = doc("app/Http/Controllers/WoController.php", src);
+        let mut plugin = Laravel::default();
+
+        let status_text = plugin.definition(&d, at(src, "->status_text", 4));
+        assert_eq!(status_text.len(), 1, "{status_text:?}");
+        assert_eq!(status_text[0].path, "/project/app/Models/WorkOrder.php");
+        assert_eq!(status_text[0].range.start.line, 14);
+
+        let full_title = plugin.definition(&d, at(src, "->full_title", 4));
+        assert_eq!(full_title.len(), 1, "{full_title:?}");
+        assert_eq!(full_title[0].path, "/project/app/Models/WorkOrder.php");
+        assert_eq!(full_title[0].range.start.line, 19);
+
+        let count_def = plugin.definition(&d, at(src, "->details_count", 4));
+        assert_eq!(count_def.len(), 1, "{count_def:?}");
+        assert_eq!(count_def[0].path, "/project/app/Models/WorkOrder.php");
+        assert_eq!(count_def[0].range.start.line, 9);
+
+        let got = plugin.completion(&d, at(src, "$workOrder->\n", 12), Some(">"));
+        let names = labels(&got);
+        assert!(names.contains(&"status_text"), "{names:?}");
+        assert!(names.contains(&"full_title"), "{names:?}");
+        assert!(names.contains(&"details_count"), "{names:?}");
     }
 }

@@ -668,6 +668,70 @@ pub(crate) fn collect_model_columns(
     out
 }
 
+pub(crate) fn collect_model_accessors(
+    project: &Project,
+    root: &str,
+    fqn: &str,
+    seed: Option<(&str, &str)>,
+) -> Vec<crate::index::Entry> {
+    let project_map = project_psr4(project);
+    let root_fqn = fqn.trim_start_matches('\\').to_owned();
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    queue.push_back(root_fqn.clone());
+
+    while let Some(cur_fqn) = queue.pop_front() {
+        let clean = cur_fqn.trim_start_matches('\\').to_owned();
+        if is_eloquent_base(&clean) {
+            continue;
+        }
+        if visited.len() >= MAX_TYPE_HOPS || !visited.insert(clean.clone()) {
+            continue;
+        }
+        let (abs_path, src) = match casts::file_of(project, &project_map, &clean) {
+            Some((rel_path, src)) => (project::join(root, &rel_path), src),
+            None if clean == root_fqn => match seed {
+                Some((seed_abs, seed_src)) => (seed_abs.to_owned(), seed_src.to_owned()),
+                None => continue,
+            },
+            None => continue,
+        };
+        let lines = Lines::new(&src);
+        for (name, detail, off) in eloquent::model_accessors(&src) {
+            if seen.insert(name.to_ascii_lowercase()) {
+                let end = src[off..]
+                    .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .map_or(src.len(), |i| off + i);
+                out.push(crate::index::Entry::new(
+                    name,
+                    Some(detail),
+                    &abs_path,
+                    lines.range(&src, off, end),
+                ));
+            }
+        }
+        let parsed = parse_type(&src);
+        let (ns, imports) = indexer::imports(&src);
+        let ns = if ns.is_empty() {
+            clean
+                .rsplit_once('\\')
+                .map(|(n, _)| n.to_owned())
+                .unwrap_or_default()
+        } else {
+            ns
+        };
+        for trait_name in parsed.traits {
+            queue.push_back(indexer::resolve(&trait_name, &ns, &imports));
+        }
+        for parent in parsed.parents {
+            queue.push_back(indexer::resolve(&parent, &ns, &imports));
+        }
+    }
+    out
+}
+
 /// Extract `@property` columns for a model from `_ide_helper_models.php` without
 /// building a full-file line index.
 pub(crate) fn ide_helper_model_columns(
@@ -855,6 +919,17 @@ pub(crate) fn find_member_in_fqn(
                     .into_iter()
                     .find(|(n, _, _)| n == member)
                     .map(|(n, _, off)| (off, off + n.len()))
+            })
+            .or_else(|| {
+                eloquent::model_accessors(&src)
+                    .into_iter()
+                    .find(|(n, _, _)| n == member)
+                    .and_then(|(_, _, off)| {
+                        let end = src[off..]
+                            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .map_or(src.len(), |i| off + i);
+                        Some((off, end))
+                    })
             });
         if let Some((m_start, m_end)) = span {
             let lines = Lines::new(&src);
