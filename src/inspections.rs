@@ -91,20 +91,24 @@ impl Laravel {
             }
         }
         let psr4 = crate::casts::psr4(&project.read_file("composer.json").unwrap_or_default());
-        let models: Vec<ModelFacts> = self
-            .cache
-            .get(RefKind::Model, project, root)
+        let model_entries = self.cache.get(RefKind::Model, project, root);
+        let model_sources = self.cache.model_sources(root);
+        let mut enum_cache = crate::enums::EnumCache::new();
+        let models: Vec<ModelFacts> = model_entries
             .iter()
             .filter_map(|e| {
                 let table = e.detail.as_deref()?.strip_prefix("table ")?.to_owned();
-                let source =
-                    crate::project::read_listed(project, &e.location.path).unwrap_or_default();
+                let source = model_sources
+                    .as_ref()
+                    .and_then(|s| s.get(&e.location.path).cloned())
+                    .or_else(|| crate::project::read_listed(project, &e.location.path).ok())
+                    .unwrap_or_default();
                 let relations = relations_by_model.get(&e.key).cloned().unwrap_or_default();
                 Some(ModelFacts {
                     name: e.key.clone(),
                     table,
                     path: e.location.path.clone(),
-                    enums: crate::enums::of_model(project, &psr4, &source),
+                    enums: crate::enums::of_model_cached(project, &psr4, &source, &mut enum_cache),
                     source,
                     relations,
                 })

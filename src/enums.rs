@@ -13,22 +13,38 @@ pub struct EnumColumn {
     pub values: Vec<(String, String)>,
 }
 
-pub fn of_model(project: &Project, psr4: &[(String, String)], model_text: &str) -> Vec<EnumColumn> {
+pub type EnumCache = std::collections::BTreeMap<String, Option<(String, Vec<(String, String)>)>>;
+
+pub fn of_model_cached(
+    project: &Project,
+    psr4: &[(String, String)],
+    model_text: &str,
+    cache: &mut EnumCache,
+) -> Vec<EnumColumn> {
     modeldoc::casts(model_text)
         .into_iter()
         .filter_map(|(column, expr)| {
             let class = cast_class(&expr)?;
             let fqn = resolve_name(model_text, &class);
-            let (_, text) = file_of(project, psr4, &fqn)?;
-            let members = objects::read(&text)?;
-            (members.kind == "enum" && members.backed.is_some() && !members.values.is_empty())
-                .then_some(EnumColumn {
-                    column,
-                    name: members.name,
-                    values: members.values,
-                })
+            let entry = cache.entry(fqn.clone()).or_insert_with(|| {
+                let (_, text) = file_of(project, psr4, &fqn)?;
+                let members = objects::read(&text)?;
+                (members.kind == "enum" && members.backed.is_some() && !members.values.is_empty())
+                    .then_some((members.name, members.values))
+            });
+            let (name, values) = entry.clone()?;
+            Some(EnumColumn {
+                column,
+                name,
+                values,
+            })
         })
         .collect()
+}
+
+pub fn of_model(project: &Project, psr4: &[(String, String)], model_text: &str) -> Vec<EnumColumn> {
+    let mut cache = EnumCache::new();
+    of_model_cached(project, psr4, model_text, &mut cache)
 }
 
 pub fn call_args(text: &str, open: usize) -> Vec<Option<String>> {

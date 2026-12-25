@@ -420,6 +420,9 @@ impl Laravel {
             return (!known.iter().any(|e| e.key == name) && creates::livewire(&name).is_some())
                 .then_some(CreateRef::Livewire { name });
         }
+        if !crate::line_has_quote(&doc.text, cursor) {
+            return None;
+        }
         let arg = php::arg_at(&doc.text, blade, cursor)?;
         if !arg.closed || arg.concat {
             return None;

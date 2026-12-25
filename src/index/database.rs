@@ -736,16 +736,14 @@ fn file_name(path: &str) -> &str {
 
 fn migrations(project: &Project, root: &str) -> Vec<(String, String)> {
     let mut paths = find(project, root, "database/migrations/**/*.php", 10_000);
-    paths.extend(crate::modules::find_in_enabled(
+    paths.extend(crate::modules::find_many_in_enabled(
         project,
         root,
-        "Database/Migrations/**/*.php",
-        5000,
-    ));
-    paths.extend(crate::modules::find_in_enabled(
-        project,
-        root,
-        "Database/migrations/**/*.php",
+        &[
+            "Database/Migrations/**/*.php",
+            "Database/migrations/**/*.php",
+            "database/migrations/**/*.php",
+        ],
         5000,
     ));
     paths.sort_by(|a, b| file_name(a).cmp(file_name(b)).then_with(|| a.cmp(b)));
@@ -768,40 +766,31 @@ pub fn schema(project: &Project, root: &str) -> Schema {
     schema
 }
 
-pub fn tables(project: &Project, root: &str) -> Vec<Entry> {
-    let mut out: Vec<Entry> = schema(project, root)
-        .tables
-        .into_iter()
-        .filter_map(|t| {
-            let place = t.created?;
-            Some(Entry::new(
-                t.name,
+pub fn index_all(project: &Project, root: &str) -> (Vec<Entry>, Vec<Entry>) {
+    let parsed = schema(project, root);
+    let mut table_entries = Vec::new();
+    let mut column_entries = Vec::new();
+    for t in parsed.tables {
+        let table = t.name;
+        if let Some(place) = t.created {
+            table_entries.push(Entry::new(
+                table.clone(),
                 Some(file_name(&place.path).to_owned()),
                 &place.path,
                 place.range,
-            ))
-        })
-        .collect();
-    out.sort_by(|a, b| a.key.cmp(&b.key));
-    out
-}
-
-pub fn columns(project: &Project, root: &str) -> Vec<Entry> {
-    schema(project, root)
-        .tables
-        .into_iter()
-        .flat_map(|t| {
-            let table = t.name;
-            t.columns.into_iter().map(move |c| {
-                Entry::new(
-                    format!("{table}.{}", c.name),
-                    Some(c.kind),
-                    &c.place.path,
-                    c.place.range,
-                )
-            })
-        })
-        .collect()
+            ));
+        }
+        for c in t.columns {
+            column_entries.push(Entry::new(
+                format!("{table}.{}", c.name),
+                Some(c.kind),
+                &c.place.path,
+                c.place.range,
+            ));
+        }
+    }
+    table_entries.sort_by(|a, b| a.key.cmp(&b.key));
+    (table_entries, column_entries)
 }
 
 #[cfg(test)]

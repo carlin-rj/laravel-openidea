@@ -152,11 +152,21 @@ pub struct Laravel {
     modules: BTreeMap<String, Vec<modules::Module>>,
 }
 
-const EVENT_SLICE: std::time::Duration = std::time::Duration::from_millis(80);
-const WARM_SLICE: std::time::Duration = std::time::Duration::from_millis(150);
+const EVENT_SLICE: std::time::Duration = std::time::Duration::from_millis(15);
+const WARM_SLICE: std::time::Duration = std::time::Duration::from_millis(25);
 const REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_millis(350);
-const PROVIDER_SLICE: std::time::Duration = std::time::Duration::from_millis(15);
 pub(crate) const VIEW_SLICE: std::time::Duration = std::time::Duration::from_millis(350);
+
+pub(crate) fn line_has_quote(text: &str, cursor: usize) -> bool {
+    let cursor = cursor.min(text.len());
+    if !text.is_char_boundary(cursor) {
+        return true;
+    }
+    let start = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[cursor..].find('\n').map_or(text.len(), |i| cursor + i);
+    let line = &text[start..end];
+    line.contains('\'') || line.contains('"')
+}
 
 fn invalidates_facts(rel_path: &str) -> bool {
     let norm = rel_path.replace('\\', "/");
@@ -505,12 +515,7 @@ impl Laravel {
     }
 
     fn laravel_project(&mut self, path: &str) -> Option<(Project, String)> {
-        let (project, root) = self.laravel_project_fast(path)?;
-        if !self.cache.has_framework(&root) {
-            let _task = host::begin_task("Indexing the Laravel project", false);
-            self.cache.load_framework(&project, &root);
-        }
-        Some((project, root))
+        self.laravel_project_fast(path)
     }
 
     pub(crate) fn ide_helper_index(
@@ -1638,7 +1643,10 @@ impl Laravel {
             .iter()
             .find(|e| e.key == model)
             .map(|e| e.location.path.clone())
-            && let Ok(src) = crate::project::read_listed(project, &path)
+            && let Some(src) = self
+                .cache
+                .model_source(root, &path)
+                .or_else(|| crate::project::read_listed(project, &path).ok())
         {
             let (ns, _) = indexer::imports(&src);
             let fqn = if ns.is_empty() {
@@ -1725,7 +1733,9 @@ impl Laravel {
             .location
             .path
             .clone();
-        crate::project::read_listed(project, &path).ok()
+        self.cache
+            .model_source(root, &path)
+            .or_else(|| crate::project::read_listed(project, &path).ok())
     }
 
     fn eloquent_members(
@@ -2350,6 +2360,7 @@ impl Laravel {
                 range: lines.range(&factory, at, at),
             }]);
         }
+        self.cache.load_framework(project, root);
         let framework = self.cache.framework(root);
         Some(framework.factory_method.clone().into_iter().collect())
     }
@@ -2369,6 +2380,7 @@ impl Laravel {
                 range: Lines::new(&factory).range(&factory, at, at),
             }]);
         }
+        self.cache.load_framework(project, root);
         let method = self.cache.framework(root).factory_method.clone()?;
         let trait_file = project
             .read_file(project::rel(root, &method.path))
@@ -3112,6 +3124,19 @@ impl Laravel {
         }
         let (project, root) = self.laravel_project_fast(&doc.path)?;
         let cursor = offset(&doc.text, at)?;
+        let blade = is_blade(&doc.path);
+        if !line_has_quote(&doc.text, cursor) {
+            if !blade {
+                return None;
+            }
+            let start = doc.text[..cursor].rfind('\n').map_or(0, |i| i + 1);
+            let end = doc.text[cursor..]
+                .find('\n')
+                .map_or(doc.text.len(), |i| cursor + i);
+            if !doc.text[start..end].contains('<') {
+                return None;
+            }
+        }
         let (want, key, start, end) = self.key_at(&project, &root, doc, cursor)?;
         let Want::Kind(kind) = want else {
             return None;
@@ -3838,10 +3863,6 @@ impl Providers for Laravel {
                 }
             }
         }
-        if !self.cache.has_framework(&root) {
-            let _task = host::begin_task("Indexing the Laravel project", false);
-            self.cache.load_framework(&project, &root);
-        }
         self.unreported_changes_throttled(&project, &root);
         if is_env_file(&doc.path) {
             let line_start = doc.text[..cursor].rfind('\n').map_or(0, |i| i + 1);
@@ -3928,15 +3949,11 @@ impl Providers for Laravel {
     }
 
     fn line_markers(&mut self, doc: &Document) -> Vec<LineMarker> {
-        let started = std::time::Instant::now();
         self.publish_live(doc);
         let Some((project, root)) = self.laravel_project_fast(&doc.path) else {
             return Vec::new();
         };
         self.remember_original(&root, &doc.path, &doc.text, false);
-        if started.elapsed() < std::time::Duration::from_millis(5) {
-            self.read_project(&project, &root, PROVIDER_SLICE);
-        }
         let bytes = doc.text.as_bytes();
         let has_marker_kw = [
             b"route".as_slice(),
@@ -4025,6 +4042,9 @@ impl Providers for Laravel {
         }
         if let Some(action) = self.model_doc_action(doc, &project, &root, cursor) {
             return vec![action];
+        }
+        if !line_has_quote(&doc.text, cursor) {
+            return Vec::new();
         }
         let Some(arg) = php::arg_at(&doc.text, is_blade(&doc.path), cursor) else {
             return Vec::new();
@@ -4265,13 +4285,13 @@ impl openidea_plugin::Plugin for Laravel {
                         if !spawned {
                             spawned |= self.sync_helpers(&project);
                         }
-                        if !spawned && started.elapsed() < std::time::Duration::from_millis(80) {
+                        if !spawned && started.elapsed() < std::time::Duration::from_millis(15) {
                             spawned |= self.sync_mcp(&project);
                         }
-                        if !spawned && started.elapsed() < std::time::Duration::from_millis(80) {
+                        if !spawned && started.elapsed() < std::time::Duration::from_millis(15) {
                             let _ = self.sync_hub_files(&project, false);
                         }
-                        if !spawned && started.elapsed() < std::time::Duration::from_millis(100) {
+                        if !spawned && started.elapsed() < std::time::Duration::from_millis(20) {
                             self.index_in_background(path, deadline);
                         }
                     }
@@ -8892,6 +8912,52 @@ class OrderController
                 .cache
                 .built_len("/project", RefKind::Translation)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn hover_code_actions_and_file_actions_do_not_load_framework_on_plain_code() {
+        use openidea_plugin::file_actions::FileActions;
+        let _host = setup();
+        let mut plugin = Laravel::default();
+        let text = "<?php\nnamespace App\\Http\\Controllers;\n\nclass PlainController\n{\n    public function ping(): int\n    {\n        return 1;\n    }\n}\n";
+        let d = doc("app/Http/Controllers/PlainController.php", text);
+        let pos = at(text, "ping", 1);
+        assert!(plugin.hover(&d, pos).is_none());
+        assert!(plugin.code_actions(&d, Range::new(pos, pos)).is_empty());
+        assert!(plugin.file_actions(&d, Range::new(pos, pos)).is_empty());
+        let _ = plugin.line_markers(&d);
+        assert!(!plugin.cache.has_framework("/project"));
+        assert!(!plugin.store("/project").ready());
+    }
+
+    #[test]
+    fn database_index_all_populates_tables_and_columns_together() {
+        let _host = setup();
+        let mut plugin = Laravel::default();
+        let project = project::project_of("/project/app/Models/User.php").unwrap();
+        let tables = plugin.cache.get(RefKind::Table, &project, "/project");
+        assert!(!tables.is_empty());
+        assert!(
+            plugin
+                .cache
+                .built_len("/project", RefKind::Column)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn model_index_caches_model_sources_for_check_facts() {
+        let _host = setup();
+        let mut plugin = Laravel::default();
+        let project = project::project_of("/project/app/Models/User.php").unwrap();
+        let models = plugin.cache.get(RefKind::Model, &project, "/project");
+        assert!(!models.is_empty());
+        assert!(
+            plugin
+                .cache
+                .model_source("/project", "/project/app/Models/User.php")
+                .is_some()
         );
     }
 }
