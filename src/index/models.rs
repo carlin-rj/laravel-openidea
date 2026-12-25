@@ -92,28 +92,15 @@ fn models_in(project: &Project, root: &str) -> Vec<(String, String, Class)> {
     paths.extend(find(project, root, "app/Model/**/*.php", 5000));
     paths.extend(find(project, root, "app/Entities/**/*.php", 5000));
     paths.extend(find(project, root, "app/**/Models/**/*.php", 5000));
-    paths.extend(crate::modules::find_in_enabled(
+    paths.extend(crate::modules::find_many_in_enabled(
         project,
         root,
-        "Models/**/*.php",
-        5000,
-    ));
-    paths.extend(crate::modules::find_in_enabled(
-        project,
-        root,
-        "app/Models/**/*.php",
-        5000,
-    ));
-    paths.extend(crate::modules::find_in_enabled(
-        project,
-        root,
-        "Entities/**/*.php",
-        5000,
-    ));
-    paths.extend(crate::modules::find_in_enabled(
-        project,
-        root,
-        "app/Entities/**/*.php",
+        &[
+            "Models/**/*.php",
+            "app/Models/**/*.php",
+            "Entities/**/*.php",
+            "app/Entities/**/*.php",
+        ],
         5000,
     ));
     paths.sort();

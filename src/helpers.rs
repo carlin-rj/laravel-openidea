@@ -371,16 +371,10 @@ fn closure_signature(text: &str, tokens: &[php::Token], start_idx: usize) -> Opt
 
 pub fn scan_macros(project: &Project, root: &str) -> Vec<MacroStub> {
     let mut paths = find(project, root, "app/Providers/**/*.php", 200);
-    paths.extend(crate::modules::find_in_enabled(
+    paths.extend(crate::modules::find_many_in_enabled(
         project,
         root,
-        "Providers/**/*.php",
-        200,
-    ));
-    paths.extend(crate::modules::find_in_enabled(
-        project,
-        root,
-        "app/Providers/**/*.php",
+        &["Providers/**/*.php", "app/Providers/**/*.php"],
         200,
     ));
     paths.sort();
@@ -648,11 +642,14 @@ namespace {{
 }
 
 impl Laravel {
-    pub(crate) fn sync_helpers(&mut self, project: &Project) {
+    pub(crate) fn sync_helpers(&mut self, project: &Project) -> bool {
         let Ok(root) = project.root() else {
-            return;
+            return false;
         };
         let enabled = host::setting_bool("ideHelpers").unwrap_or(true);
+        if self.helpers_synced.get(&root) == Some(&enabled) {
+            return false;
+        }
         let current = project.read_file(STUB_PATH).ok();
         let wanted = if enabled {
             let model = user_model(&project.read_file("config/auth.php").unwrap_or_default());
@@ -661,13 +658,10 @@ impl Laravel {
         } else {
             String::new()
         };
+        self.helpers_synced.insert(root.clone(), enabled);
         if current.as_deref().unwrap_or("") == wanted {
-            return;
+            return false;
         }
-        if self.helpers_synced.get(&root) == Some(&wanted) {
-            return;
-        }
-        self.helpers_synced.insert(root.clone(), wanted.clone());
         let mode = runner::detect(project);
         let _task = host::begin_task("Laravel: updating the IDE helper stubs", false);
         let run = mode.php_args(&[
@@ -689,6 +683,7 @@ impl Laravel {
             }
             Err(e) => audit::failed("IDE helper sync", &e),
         }
+        true
     }
 
     pub(crate) fn path_items(&mut self, project: &Project, root: &str, base: &str) -> Vec<Entry> {

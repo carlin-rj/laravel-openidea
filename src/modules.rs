@@ -121,22 +121,36 @@ pub fn module_of_rel(rel_path: &str) -> Option<&str> {
 /// Find files matching `Modules/*/{suffix}` (or `Modules/{suffix}` when `suffix` starts with `**`)
 /// in a single host `find()` call, filtered in memory to enabled modules.
 pub fn find_in_enabled(project: &Project, root: &str, suffix: &str, limit: u32) -> Vec<String> {
+    find_many_in_enabled(project, root, &[suffix], limit)
+}
+
+/// Find files matching multiple suffixes under enabled modules while computing
+/// `enabled_names()` only once.
+pub fn find_many_in_enabled(
+    project: &Project,
+    root: &str,
+    suffixes: &[&str],
+    limit: u32,
+) -> Vec<String> {
     let enabled = enabled_names(project, root);
     if enabled.is_empty() {
         return Vec::new();
     }
-    let glob = if suffix.starts_with("**") {
-        format!("{DEFAULT_ROOT}/{suffix}")
-    } else {
-        format!("{DEFAULT_ROOT}/*/{suffix}")
-    };
-    find(project, root, &glob, limit)
-        .into_iter()
-        .filter(|path| {
-            let rel_path = rel(root, path).replace('\\', "/");
-            module_of_rel(&rel_path).is_some_and(|name| enabled.contains(name))
-        })
-        .collect()
+    let mut out = Vec::new();
+    for suffix in suffixes {
+        let glob = if suffix.starts_with("**") {
+            format!("{DEFAULT_ROOT}/{suffix}")
+        } else {
+            format!("{DEFAULT_ROOT}/*/{suffix}")
+        };
+        for path in find(project, root, &glob, limit) {
+            let rel_path = rel(root, &path).replace('\\', "/");
+            if module_of_rel(&rel_path).is_some_and(|name| enabled.contains(name)) {
+                out.push(path);
+            }
+        }
+    }
+    out
 }
 
 pub fn namespace_for_route_file(rel_path: &str, modules: &[Module]) -> Option<String> {

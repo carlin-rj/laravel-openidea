@@ -84,7 +84,7 @@ const MAX_COMPLETIONS: usize = 500;
 const STATUS_ID: &str = "laravel";
 const USAGE_FILES: usize = 300;
 const MANY_CHANGES: usize = 200;
-const WATCHED: [&str; 15] = [
+const WATCHED: [&str; 16] = [
     "app/**",
     "routes/**",
     "config/**",
@@ -98,6 +98,7 @@ const WATCHED: [&str; 15] = [
     "composer.lock",
     "vendor/composer/installed.json",
     "modules_statuses.json",
+    "_ide_helper_models.php",
     ".env",
     ".env.example",
 ];
@@ -132,7 +133,8 @@ pub struct Laravel {
     warned: BTreeSet<String>,
     pest: BTreeMap<String, pest::Names>,
     mcp_synced: BTreeMap<String, String>,
-    helpers_synced: BTreeMap<String, String>,
+    helpers_synced: BTreeMap<String, bool>,
+    ide_helper: BTreeMap<String, std::rc::Rc<eloquent::IdeHelperIndex>>,
     listed: BTreeMap<String, (u64, Vec<String>)>,
     hub_pending: Option<hubtabs::Pending>,
     hub_synced: BTreeSet<String>,
@@ -146,12 +148,29 @@ pub struct Laravel {
     modules: BTreeMap<String, Vec<modules::Module>>,
 }
 
-const EVENT_SLICE: std::time::Duration = std::time::Duration::from_millis(120);
-const WARM_SLICE: std::time::Duration = std::time::Duration::from_millis(250);
+const EVENT_SLICE: std::time::Duration = std::time::Duration::from_millis(80);
+const WARM_SLICE: std::time::Duration = std::time::Duration::from_millis(150);
 const REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_millis(350);
-const COLD_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+const COLD_BUDGET: std::time::Duration = std::time::Duration::from_millis(80);
 const PROVIDER_SLICE: std::time::Duration = std::time::Duration::from_millis(15);
 pub(crate) const VIEW_SLICE: std::time::Duration = std::time::Duration::from_millis(350);
+
+fn invalidates_facts(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    if matches!(
+        norm.as_str(),
+        "_ide_helper_models.php" | "composer.json" | "modules_statuses.json"
+    ) || norm.to_ascii_lowercase().contains("enum")
+    {
+        return true;
+    }
+    RefKind::affected_by(&norm).into_iter().any(|k| {
+        matches!(
+            k,
+            RefKind::Model | RefKind::Relation | RefKind::Column | RefKind::Config
+        )
+    })
+}
 
 fn kebab(name: &str) -> String {
     let mut out = String::new();
@@ -491,15 +510,72 @@ impl Laravel {
         Some((project, root))
     }
 
-    fn index_in_background(&mut self, path: &str) {
-        if let Some((project, root)) = self.laravel_project(path)
+    pub(crate) fn ide_helper_index(
+        &mut self,
+        project: &Project,
+        root: &str,
+    ) -> std::rc::Rc<eloquent::IdeHelperIndex> {
+        if let Some(cached) = self.ide_helper.get(root) {
+            return cached.clone();
+        }
+        let parsed = match project.read_file("_ide_helper_models.php") {
+            Ok(text) => eloquent::IdeHelperIndex::parse(&text),
+            Err(_) => eloquent::IdeHelperIndex::default(),
+        };
+        let rc = std::rc::Rc::new(parsed);
+        self.ide_helper.insert(root.to_owned(), rc.clone());
+        rc
+    }
+
+    fn ide_helper_entries(
+        &mut self,
+        project: &Project,
+        root: &str,
+        fqn: &str,
+        short: &str,
+        relation_names: &BTreeSet<String>,
+    ) -> Vec<Entry> {
+        let index = self.ide_helper_index(project, root);
+        let props = index.get(fqn, short);
+        if props.is_empty() {
+            return Vec::new();
+        }
+        let abs_path = project::join(root, "_ide_helper_models.php");
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for prop in props {
+            let lower = prop.name.to_ascii_lowercase();
+            if prop.name.is_empty() || relation_names.contains(&lower) || !seen.insert(lower) {
+                continue;
+            }
+            out.push(Entry::new(
+                prop.name.clone(),
+                Some(format!("{} · _ide_helper_models", prop.ty)),
+                &abs_path,
+                prop.range,
+            ));
+        }
+        out
+    }
+
+    fn index_in_background(&mut self, path: &str, deadline: std::time::Instant) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        if let Some((project, root)) = self.laravel_project_fast(path)
             && (!self.cache.has_framework(&root)
                 || !self.facts_ready(&root)
                 || !self.usages_ready(&root))
         {
             let _task = host::begin_task("Indexing the Laravel project", false);
-            if self.warm_up(&project, &root, WARM_SLICE) {
-                self.read_project(&project, &root, EVENT_SLICE);
+            if self.warm_up(&project, &root, left) {
+                let read_left = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(EVENT_SLICE);
+                if !read_left.is_zero() {
+                    self.read_project(&project, &root, read_left);
+                }
             }
         }
     }
@@ -512,7 +588,9 @@ impl Laravel {
         {
             return false;
         }
-        self.cached_facts(project, root);
+        if self.cache.built_len(root, RefKind::Model).is_some() {
+            self.cached_facts(project, root);
+        }
         std::time::Instant::now() < deadline
     }
 
@@ -565,6 +643,8 @@ impl Laravel {
     fn forget_everything(&mut self) {
         self.hub_tables = None;
         self.facts_cache.clear();
+        self.ide_helper.clear();
+        self.helpers_synced.clear();
         self.files.clear();
         self.originals.clear();
         self.live.clear();
@@ -591,20 +671,29 @@ impl Laravel {
         let Ok(root) = project.root() else {
             return false;
         };
+        let rel_path = project::rel(&root, path).replace('\\', "/");
         self.hub_tables = None;
-        self.facts_cache.clear();
+        if rel_path == "_ide_helper_models.php" {
+            self.ide_helper.remove(&root);
+        }
+        if rel_path == "config/auth.php"
+            || (rel_path.contains("Providers/") && rel_path.ends_with("Provider.php"))
+        {
+            self.helpers_synced.remove(&root);
+        }
+        if invalidates_facts(&rel_path) {
+            self.facts_cache.remove(&root);
+        }
         self.live.remove(path);
         self.stamps.remove(path);
-        if path.replace('\\', "/").ends_with("/composer.lock")
-            && self.statuses.remove(&root).is_some()
-        {
+        if rel_path == "composer.lock" && self.statuses.remove(&root).is_some() {
             self.show_status(&project, &root);
         }
         self.reindex_usages(&project, &root, path);
         self.forget_commands(&root, path);
         self.invalidate_modules(&root, path);
         self.cache.invalidate(&root, path);
-        if path.replace('\\', "/").contains("/tests/") {
+        if rel_path.contains("tests/") {
             self.pest.remove(&root);
         }
         match project.read_file(path) {
@@ -1840,13 +1929,9 @@ impl Laravel {
                     "1",
                 );
             }
-            for entry in container::ide_helper_model_columns(
-                project,
-                root,
-                &fqn,
-                short_model(&model),
-                &seen_relations,
-            ) {
+            for entry in
+                self.ide_helper_entries(project, root, &fqn, short_model(&model), &seen_relations)
+            {
                 push_field(
                     &entry.key,
                     entry
@@ -2397,15 +2482,10 @@ impl Laravel {
         }
         let model_src = self.model_source(project, root, &doc.text, &model);
         if let Some((fqn, _, _)) = &model_src
-            && let Some(entry) = container::ide_helper_model_columns(
-                project,
-                root,
-                fqn,
-                short_model(&model),
-                &BTreeSet::new(),
-            )
-            .into_iter()
-            .find(|e| e.key == word)
+            && let Some(entry) = self
+                .ide_helper_entries(project, root, fqn, short_model(&model), &BTreeSet::new())
+                .into_iter()
+                .find(|e| e.key == word)
         {
             return Some(vec![entry.location]);
         }
@@ -2505,8 +2585,8 @@ impl Laravel {
             });
         // 1. Prefer _ide_helper_models.php when present.
         if let Some((m, short, ref rel_names, ref source)) = model_ctx {
-            let fqn = source.as_ref().map_or(m, |(f, _, _)| f.as_str());
-            for entry in container::ide_helper_model_columns(project, root, fqn, short, rel_names) {
+            let fqn = source.as_ref().map_or(m, |(f, _, _)| f.as_str()).to_owned();
+            for entry in self.ide_helper_entries(project, root, &fqn, short, rel_names) {
                 if seen.insert(entry.key.to_ascii_lowercase()) {
                     entries.push(entry);
                 }
@@ -3768,7 +3848,6 @@ impl Providers for Laravel {
     }
 
     fn code_actions(&mut self, doc: &Document, selection: Range) -> Vec<CodeAction> {
-        self.publish_live(doc);
         let Some((project, root)) = self.laravel_project(&doc.path) else {
             return Vec::new();
         };
@@ -3776,6 +3855,7 @@ impl Providers for Laravel {
             return Vec::new();
         };
         let mut fixes = self.fix_actions(&project, &root, doc, cursor);
+        self.publish_live(doc);
         fixes.extend(self.rename_actions(&project, &root, doc, cursor));
         fixes.extend(self.form_request_action(&project, doc, cursor));
         if !fixes.is_empty() {
@@ -3912,12 +3992,8 @@ impl openidea_plugin::Plugin for Laravel {
             .or_error("listing the open projects")
             .unwrap_or_default()
         {
-            if let Ok(root) = project.root()
-                && let Some((project, root)) = self.laravel_project(&root)
-            {
-                self.unreported_changes(&project, &root);
-                self.sync_mcp(&project);
-                self.sync_helpers(&project);
+            if let Ok(root) = project.root() {
+                let _ = self.laravel_project_fast(&root);
             }
         }
         Ok(())
@@ -3937,6 +4013,9 @@ impl openidea_plugin::Plugin for Laravel {
     }
 
     fn handle_events(&mut self, events: &[Event], _ctx: &Invocation) {
+        let started = std::time::Instant::now();
+        let deadline = started + WARM_SLICE;
+        let mut spawned = false;
         let mut paths = BTreeSet::new();
         for event in events {
             match event {
@@ -3944,15 +4023,21 @@ impl openidea_plugin::Plugin for Laravel {
                     if let Some(project) = project_of(path)
                         && let Ok(root) = project.root()
                     {
-                        let norm = path.replace('\\', "/");
-                        if norm.ends_with("/config/auth.php")
-                            || (norm.contains("/Providers/") && norm.ends_with("Provider.php"))
+                        let rel_path = project::rel(&root, path).replace('\\', "/");
+                        if rel_path == "_ide_helper_models.php" {
+                            self.ide_helper.remove(&root);
+                        }
+                        if rel_path == "config/auth.php"
+                            || (rel_path.contains("Providers/")
+                                && rel_path.ends_with("Provider.php"))
                         {
                             self.helpers_synced.remove(&root);
-                            self.sync_helpers(&project);
+                            spawned |= self.sync_helpers(&project);
                         }
                         self.hub_tables = None;
-                        self.facts_cache.clear();
+                        if invalidates_facts(&rel_path) {
+                            self.facts_cache.remove(&root);
+                        }
                         self.live.remove(path);
                         self.reindex_usages(&project, &root, path);
                         self.forget_commands(&root, path);
@@ -3960,17 +4045,17 @@ impl openidea_plugin::Plugin for Laravel {
                         if let Ok(text) = project.read_file(path) {
                             self.remember_original(&root, path, &text, true);
                         }
-                        if path.replace('\\', "/").contains("/tests/") {
+                        if rel_path.contains("tests/") {
                             self.pest.remove(&root);
                         }
-                        if self.laravel_project(path).is_some() {
+                        if self.laravel_project_fast(path).is_some() {
                             self.tools_on_save(&project, &root, path);
                         }
                     }
                     paths.insert(path.clone());
                 }
                 Event::FileOpened(path) => {
-                    self.index_in_background(path);
+                    self.index_in_background(path, deadline);
                     self.status_for(path);
                     if let Some(project) = project_of(path)
                         && let Ok(root) = project.root()
@@ -4009,13 +4094,21 @@ impl openidea_plugin::Plugin for Laravel {
                     paths.insert(repo.clone());
                 }
                 Event::EditorFocused(Some(path)) => {
-                    self.index_in_background(path);
                     self.hub_tab_focused(path);
-                    if let Some((project, root)) = self.laravel_project(path) {
+                    if let Some((project, root)) = self.laravel_project_fast(path) {
                         self.show_status(&project, &root);
-                        self.sync_mcp(&project);
-                        self.sync_helpers(&project);
-                        let _ = self.sync_hub_files(&project, false);
+                        if !spawned {
+                            spawned |= self.sync_helpers(&project);
+                        }
+                        if !spawned && started.elapsed() < std::time::Duration::from_millis(80) {
+                            spawned |= self.sync_mcp(&project);
+                        }
+                        if !spawned && started.elapsed() < std::time::Duration::from_millis(80) {
+                            let _ = self.sync_hub_files(&project, false);
+                        }
+                        if !spawned && started.elapsed() < std::time::Duration::from_millis(100) {
+                            self.index_in_background(path, deadline);
+                        }
                     }
                 }
                 _ => {}
@@ -4028,15 +4121,15 @@ impl openidea_plugin::Plugin for Laravel {
             .map(|(root, _)| root.clone())
             .collect();
         for root in roots {
-            if let Some((project, root)) = self.laravel_project(&root) {
+            if let Some((project, root)) = self.laravel_project_fast(&root) {
                 paths.extend(self.unreported_changes(&project, &root));
             }
         }
-        let started = std::time::Instant::now();
         for path in paths {
-            let budget = WARM_SLICE.saturating_sub(started.elapsed());
-            if !budget.is_zero()
-                && let Some((project, root)) = self.laravel_project(&path)
+            let budget = deadline.saturating_duration_since(std::time::Instant::now());
+            if !spawned
+                && !budget.is_zero()
+                && let Some((project, root)) = self.laravel_project_fast(&path)
             {
                 self.warm_up(&project, &root, budget);
             }
@@ -8459,5 +8552,119 @@ class OrderController
         assert_eq!(legacy_def.len(), 1, "{legacy_def:?}");
         assert_eq!(legacy_def[0].path, "/project/app/Model/LegacyOrder.php");
         assert_eq!(legacy_def[0].range.start.line, 4);
+    }
+
+    #[test]
+    fn activate_stays_fast_without_syncing_helpers_or_facts() {
+        let host = setup().with_capabilities(&["project.read", "editor.read", "process:php"]);
+        let runs = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let counter = runs.clone();
+        host.on_process("php", move |_args, _stdin| {
+            *counter.borrow_mut() += 1;
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = Laravel::default();
+        plugin
+            .activate(&host.context("pedro.laravel-openidea"))
+            .unwrap();
+        assert_eq!(host.status_items()[STATUS_ID].text, "Laravel 12.3.0");
+        assert!(!plugin.facts_ready("/project"));
+        assert!(!plugin.helpers_synced.contains_key("/project"));
+        assert_eq!(*runs.borrow(), 0, "activate must not spawn php");
+    }
+
+    #[test]
+    fn sync_helpers_caches_up_to_date_stub_across_focus_events() {
+        let host = setup().with_capabilities(&["project.read", "editor.read", "process:php"]);
+        let model = helpers::user_model(&std::fs::read_to_string("/dev/null").unwrap_or_default());
+        let wanted = helpers::stub_for(&model, &[]);
+        host.add_file(helpers::STUB_PATH, &wanted);
+        host.add_file(hubtabs::INDEX, &hubtabs::wanted());
+        let runs = std::rc::Rc::new(std::cell::RefCell::new(0usize));
+        let counter = runs.clone();
+        host.on_process("php", move |_args, _stdin| {
+            *counter.borrow_mut() += 1;
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+        let mut plugin = Laravel::default();
+        let file = "/project/app/Http/Controllers/UsersController.php";
+        plugin.handle_events(
+            &[Event::EditorFocused(Some(file.into()))],
+            &host.invocation(),
+        );
+        assert_eq!(plugin.helpers_synced.get("/project"), Some(&true));
+        plugin.handle_events(
+            &[Event::EditorFocused(Some(file.into()))],
+            &host.invocation(),
+        );
+        assert_eq!(plugin.helpers_synced.get("/project"), Some(&true));
+        assert_eq!(*runs.borrow(), 0, "up-to-date stub must not spawn php");
+    }
+
+    #[test]
+    fn saving_non_model_file_preserves_facts_cache_while_ide_helper_invalidates_it() {
+        let host = setup();
+        host.add_file(
+            "_ide_helper_models.php",
+            "<?php\nnamespace App\\Models {\n    /**\n     * @property string $old_col\n     */\n    class User {}\n}\n",
+        );
+        let mut plugin = Laravel::default();
+        let project = project::project_of("/project/app/Models/User.php").unwrap();
+        let before_facts = plugin.cached_facts(&project, "/project");
+        assert!(plugin.facts_ready("/project"));
+        assert!(before_facts.1["users"].contains("old_col"));
+        assert!(
+            plugin
+                .ide_helper_index(&project, "/project")
+                .get("App\\Models\\User", "User")
+                .iter()
+                .any(|p| p.name == "old_col")
+        );
+
+        plugin.handle_events(
+            &[Event::FileSaved(
+                "/project/app/Http/Controllers/UsersController.php".into(),
+            )],
+            &host.invocation(),
+        );
+        assert!(
+            plugin.facts_ready("/project"),
+            "saving a controller must keep facts_cache warm"
+        );
+        assert!(
+            std::rc::Rc::ptr_eq(&before_facts, &plugin.cached_facts(&project, "/project")),
+            "saving a controller must not rebuild facts_cache"
+        );
+
+        host.add_file(
+            "_ide_helper_models.php",
+            "<?php\nnamespace App\\Models {\n    /**\n     * @property string $new_col\n     */\n    class User {}\n}\n",
+        );
+        plugin.handle_events(
+            &[Event::FileSaved("/project/_ide_helper_models.php".into())],
+            &host.invocation(),
+        );
+        let after_facts = plugin.cached_facts(&project, "/project");
+        assert!(
+            !std::rc::Rc::ptr_eq(&before_facts, &after_facts),
+            "saving _ide_helper_models.php must invalidate facts_cache"
+        );
+        assert!(after_facts.1["users"].contains("new_col"));
+        assert!(!after_facts.1["users"].contains("old_col"));
+        let props = plugin.ide_helper_index(&project, "/project");
+        let names: Vec<&str> = props
+            .get("App\\Models\\User", "User")
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(names, ["new_col"]);
     }
 }

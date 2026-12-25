@@ -834,68 +834,6 @@ pub(crate) fn collect_model_accessors(
     out
 }
 
-/// Extract `@property` columns for a model from `_ide_helper_models.php` without
-/// building a full-file line index.
-pub(crate) fn ide_helper_model_columns(
-    project: &Project,
-    root: &str,
-    fqn: &str,
-    short: &str,
-    relation_names: &BTreeSet<String>,
-) -> Vec<crate::index::Entry> {
-    let Ok(text) = project.read_file("_ide_helper_models.php") else {
-        return Vec::new();
-    };
-    let props = eloquent::ide_helper_properties(&text, fqn, short);
-    let Some((_, _, first_off)) = props.first() else {
-        return Vec::new();
-    };
-    let abs_path = project::join(root, "_ide_helper_models.php");
-    let first_off = (*first_off).min(text.len());
-    let mut cur_byte = text[..first_off].rfind('\n').map_or(0, |i| i + 1);
-    let mut cur_line = text[..cur_byte].bytes().filter(|&b| b == b'\n').count() as u32;
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for (name, ty, off) in props {
-        if name.is_empty()
-            || relation_names.contains(&name.to_ascii_lowercase())
-            || !seen.insert(name.to_ascii_lowercase())
-        {
-            continue;
-        }
-        let start = off.min(text.len());
-        if start < cur_byte {
-            cur_byte = text[..start].rfind('\n').map_or(0, |i| i + 1);
-            cur_line = text[..cur_byte].bytes().filter(|&b| b == b'\n').count() as u32;
-        } else {
-            let newlines = text[cur_byte..start]
-                .bytes()
-                .filter(|&b| b == b'\n')
-                .count() as u32;
-            if newlines > 0 {
-                cur_line += newlines;
-                cur_byte = text[..start].rfind('\n').map_or(0, |i| i + 1);
-            }
-        }
-        let col_start = text[cur_byte..start]
-            .chars()
-            .map(|c| c.len_utf16() as u32)
-            .sum();
-        let col_end = col_start + name.chars().map(|c| c.len_utf16() as u32).sum::<u32>();
-        let range = openidea_plugin::Range::new(
-            openidea_plugin::Position::new(cur_line, col_start),
-            openidea_plugin::Position::new(cur_line, col_end),
-        );
-        out.push(crate::index::Entry::new(
-            name,
-            Some(format!("{ty} · _ide_helper_models")),
-            &abs_path,
-            range,
-        ));
-    }
-    out
-}
-
 pub(crate) fn collect_model_relations(
     project: &Project,
     root: &str,

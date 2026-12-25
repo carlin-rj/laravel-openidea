@@ -50,16 +50,15 @@ impl Laravel {
     }
 
     fn check_facts(&mut self, project: &Project, root: &str) -> Parts {
-        let relations: Vec<(String, String)> = self
-            .cache
-            .get(RefKind::Relation, project, root)
-            .iter()
-            .filter_map(|e| {
-                e.key
-                    .split_once('.')
-                    .map(|(m, r)| (m.to_owned(), r.to_owned()))
-            })
-            .collect();
+        let mut relations_by_model: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for e in self.cache.get(RefKind::Relation, project, root).iter() {
+            if let Some((m, r)) = e.key.split_once('.') {
+                relations_by_model
+                    .entry(m.to_owned())
+                    .or_default()
+                    .push(r.to_owned());
+            }
+        }
         let psr4 = crate::casts::psr4(&project.read_file("composer.json").unwrap_or_default());
         let models: Vec<ModelFacts> = self
             .cache
@@ -69,17 +68,14 @@ impl Laravel {
                 let table = e.detail.as_deref()?.strip_prefix("table ")?.to_owned();
                 let source =
                     crate::project::read_listed(project, &e.location.path).unwrap_or_default();
+                let relations = relations_by_model.get(&e.key).cloned().unwrap_or_default();
                 Some(ModelFacts {
                     name: e.key.clone(),
                     table,
                     path: e.location.path.clone(),
                     enums: crate::enums::of_model(project, &psr4, &source),
                     source,
-                    relations: relations
-                        .iter()
-                        .filter(|(m, _)| *m == e.key)
-                        .map(|(_, r)| r.clone())
-                        .collect(),
+                    relations,
                 })
             })
             .collect();
@@ -92,6 +88,7 @@ impl Laravel {
                     .insert(c.to_owned());
             }
         }
+        let ide_helper = self.ide_helper_index(project, root);
         for model in &models {
             let (ns, _) = crate::indexer::imports(&model.source);
             let fqn = if ns.is_empty() {
@@ -105,14 +102,10 @@ impl Laravel {
                 .map(|r| r.to_ascii_lowercase())
                 .collect();
             let cols = columns.entry(model.table.clone()).or_default();
-            for entry in crate::container::ide_helper_model_columns(
-                project,
-                root,
-                &fqn,
-                &model.name,
-                &rel_names,
-            ) {
-                cols.insert(entry.key);
+            for prop in ide_helper.get(&fqn, &model.name) {
+                if !rel_names.contains(&prop.name.to_ascii_lowercase()) {
+                    cols.insert(prop.name.clone());
+                }
             }
             for (name, _, _) in crate::eloquent::phpdoc_properties(&model.source) {
                 if !rel_names.contains(&name.to_ascii_lowercase()) {
