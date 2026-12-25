@@ -508,6 +508,113 @@ fn statement_origin(text: &str, tokens: &[Token], from: usize, end: usize) -> Op
             many: false,
         });
     }
+    if ident(tokens, from) == Some("match")
+        && tokens.get(from + 1).is_some_and(|t| t.kind == Kind::Open('('))
+        && let Some(cond_close) = matching_close(tokens, from + 1, end)
+        && tokens
+            .get(cond_close + 1)
+            .is_some_and(|t| t.kind == Kind::Open('{'))
+    {
+        let body_open = cond_close + 1;
+        let mut depth = 0i32;
+        let mut arm_start: Option<usize> = None;
+        let mut merged: Option<Origin> = None;
+        for (k, tok) in tokens.iter().enumerate().take(end).skip(body_open) {
+            match tok.kind {
+                Kind::Open(_) => depth += 1,
+                Kind::Close(_) => {
+                    if depth == 1 && tok.kind == Kind::Close('}') {
+                        if let Some(s) = arm_start.take() {
+                            merged = merge_branch_origins(
+                                merged,
+                                statement_origin(text, tokens, s, k),
+                            );
+                        }
+                        break;
+                    }
+                    depth -= 1;
+                }
+                Kind::DoubleArrow if depth == 1 => {
+                    arm_start = Some(k + 1);
+                }
+                Kind::Comma if depth == 1 => {
+                    if let Some(s) = arm_start.take() {
+                        merged =
+                            merge_branch_origins(merged, statement_origin(text, tokens, s, k));
+                    }
+                }
+                _ => {}
+            }
+        }
+        return merged;
+    }
+    if let Some(func) = ident(tokens, from)
+        && tokens.get(from + 1).is_some_and(|t| t.kind == Kind::Open('('))
+        && let Some(close) = matching_close(tokens, from + 1, end)
+        && close + 1 == end
+    {
+        if func.eq_ignore_ascii_case("tap") {
+            let mut depth = 0i32;
+            let mut arg_end = close;
+            for (k, tok) in tokens.iter().enumerate().take(close).skip(from + 2) {
+                match tok.kind {
+                    Kind::Open(_) => depth += 1,
+                    Kind::Close(_) => depth -= 1,
+                    Kind::Comma if depth == 0 => {
+                        arg_end = k;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            return statement_origin(text, tokens, from + 2, arg_end);
+        }
+        if (func.eq_ignore_ascii_case("app") || func.eq_ignore_ascii_case("resolve"))
+            && let Some(Kind::Ident(cls)) = tokens.get(from + 2).map(|t| &t.kind)
+            && tokens
+                .get(from + 3)
+                .is_some_and(|t| t.kind == Kind::DoubleColon)
+            && ident(tokens, from + 4).is_some_and(|k| k.eq_ignore_ascii_case("class"))
+        {
+            return Some(Origin::Class {
+                name: short(cls),
+                many: false,
+            });
+        }
+    }
+    if let Kind::Ident(class) = &first.kind
+        && tokens.get(from + 1).map(|t| &t.kind) == Some(&Kind::DoubleColon)
+        && ident(tokens, from + 2).is_some_and(|m| m.eq_ignore_ascii_case("make"))
+        && tokens.get(from + 3).is_some_and(|t| t.kind == Kind::Open('('))
+        && class.rsplit('\\').next().is_some_and(|s| s.eq_ignore_ascii_case("app"))
+        && let Some(Kind::Ident(cls)) = tokens.get(from + 4).map(|t| &t.kind)
+        && tokens
+            .get(from + 5)
+            .is_some_and(|t| t.kind == Kind::DoubleColon)
+        && ident(tokens, from + 6).is_some_and(|k| k.eq_ignore_ascii_case("class"))
+    {
+        return Some(Origin::Class {
+            name: short(cls),
+            many: false,
+        });
+    }
+    if ident(tokens, from).is_some_and(|f| f.eq_ignore_ascii_case("app"))
+        && tokens.get(from + 1).is_some_and(|t| t.kind == Kind::Open('('))
+        && tokens.get(from + 2).is_some_and(|t| t.kind == Kind::Close(')'))
+        && tokens.get(from + 3).is_some_and(|t| t.kind == Kind::ObjectOp)
+        && ident(tokens, from + 4).is_some_and(|m| m.eq_ignore_ascii_case("make"))
+        && tokens.get(from + 5).is_some_and(|t| t.kind == Kind::Open('('))
+        && let Some(Kind::Ident(cls)) = tokens.get(from + 6).map(|t| &t.kind)
+        && tokens
+            .get(from + 7)
+            .is_some_and(|t| t.kind == Kind::DoubleColon)
+        && ident(tokens, from + 8).is_some_and(|k| k.eq_ignore_ascii_case("class"))
+    {
+        return Some(Origin::Class {
+            name: short(cls),
+            many: false,
+        });
+    }
     if let Kind::Ident(class) = &first.kind
         && tokens.get(from + 1).map(|t| &t.kind) == Some(&Kind::DoubleColon)
     {
@@ -1789,5 +1896,37 @@ namespace App\Entities {
                 })
                 .collect();
         assert_eq!(order_props, ["status"]);
+    }
+
+    #[test]
+    fn infers_match_tap_and_container_calls() {
+        let text = r#"<?php
+function handle($kind, $w) {
+    $a = match ($kind) {
+        'new' => WorkOrder::create([]),
+        default => WorkOrder::query()->find(1),
+    };
+    $b = tap(WorkOrder::find(1), fn ($o) => $o->save());
+    $c = app(WorkOrderService::class);
+    $d = resolve(\App\Services\WorkOrderService::class);
+    $e = App::make(WorkOrderService::class);
+    $f = app()->make(WorkOrderService::class);
+    |
+}
+"#;
+        let cursor = text.rfind('|').unwrap();
+        let text = format!("{}{}", &text[..cursor], &text[cursor + 1..]);
+        let cls = |name: &str| {
+            Some(Origin::Class {
+                name: name.into(),
+                many: false,
+            })
+        };
+        assert_eq!(origin(&text, cursor, "a"), cls("WorkOrder"));
+        assert_eq!(origin(&text, cursor, "b"), cls("WorkOrder"));
+        assert_eq!(origin(&text, cursor, "c"), cls("WorkOrderService"));
+        assert_eq!(origin(&text, cursor, "d"), cls("WorkOrderService"));
+        assert_eq!(origin(&text, cursor, "e"), cls("WorkOrderService"));
+        assert_eq!(origin(&text, cursor, "f"), cls("WorkOrderService"));
     }
 }

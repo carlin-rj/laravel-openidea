@@ -1155,7 +1155,8 @@ impl Laravel {
         let (mut current, mut shape) = match base {
             eloquent::Base::This => {
                 let scope = scope_of(text);
-                (scope.class.filter(|_| scope.model)?, Shape::Model)
+                let class = scope.class?;
+                (class, Shape::Model)
             }
             eloquent::Base::AuthUser => ("User".to_owned(), Shape::Model),
             eloquent::Base::Static(class) => {
@@ -1209,13 +1210,42 @@ impl Laravel {
                 }
             }
         };
-        if !models.contains(short_model(&current))
-            && self.model_source(project, root, text, &current).is_none()
-        {
+        let mut is_model = models.contains(short_model(&current))
+            || self.model_source(project, root, text, &current).is_some();
+        if !is_model && path.is_empty() {
             return None;
         }
+        let mut cur_fqn = if !is_model {
+            container::resolve_class_fqn(text, &current)?
+        } else {
+            String::new()
+        };
         let scopes = self.cache.get(RefKind::Scope, project, root);
         for step in path {
+            if !is_model {
+                let own_fqn = scope_of(text)
+                    .class
+                    .and_then(|c| container::resolve_class_fqn(text, &c));
+                let seed = (own_fqn.as_deref() == Some(cur_fqn.as_str())).then_some(text);
+                let (next_fqn, many) = if let Some(call) = step.strip_suffix("()") {
+                    container::resolve_method_return_type(project, &cur_fqn, call)?
+                } else {
+                    (
+                        container::resolve_property_type_seeded(project, &cur_fqn, step, seed)?,
+                        false,
+                    )
+                };
+                if models.contains(short_model(&next_fqn))
+                    || self.model_source(project, root, text, &next_fqn).is_some()
+                {
+                    current = next_fqn;
+                    shape = if many { Shape::Many } else { Shape::Model };
+                    is_model = true;
+                } else {
+                    cur_fqn = next_fqn;
+                }
+                continue;
+            }
             if let Some(call) = step.strip_suffix("()") {
                 let relation = (shape == Shape::Model)
                     .then(|| {
@@ -1250,7 +1280,7 @@ impl Laravel {
             };
             current = target;
         }
-        Some((current, shape))
+        is_model.then_some((current, shape))
     }
 
     fn enclosing_model(&mut self, project: &Project, text: &str) -> Option<String> {
@@ -1276,36 +1306,80 @@ impl Laravel {
             return None;
         }
         let mut current = match head.strip_prefix('$') {
-            Some("this") => self.enclosing_model(project, text)?,
-            Some(var) => self
-                .chain_of(
+            Some("this") => {
+                if let Some(m) = self.enclosing_model(project, text) {
+                    m
+                } else if !steps.is_empty() {
+                    scope_of(text).class?
+                } else {
+                    return None;
+                }
+            }
+            Some(var) => {
+                if let Some((m, _)) = self.chain_of(
                     project,
                     root,
                     (text, cursor),
                     &eloquent::Base::Var(var.to_owned()),
                     &[],
                     depth + 1,
-                )
-                .map(|(m, _)| m)?,
+                ) {
+                    m
+                } else if !steps.is_empty() {
+                    match eloquent::origin(text, cursor, var)? {
+                        eloquent::Origin::Class { name, .. }
+                        | eloquent::Origin::Query { name } => name,
+                        eloquent::Origin::Chain { .. } => return None,
+                    }
+                } else {
+                    return None;
+                }
+            }
             None if matches!(head, "self" | "static") => self.enclosing_model(project, text)?,
             None => head.to_owned(),
         };
-        let has_cached = self
-            .cache
-            .get(RefKind::Model, project, root)
-            .iter()
-            .any(|e| e.key == short_model(&current));
-        if !has_cached && self.model_source(project, root, text, &current).is_none() {
-            return None;
-        }
+        let is_model_name = |this: &mut Self, name: &str| {
+            this.cache
+                .get(RefKind::Model, project, root)
+                .iter()
+                .any(|e| e.key == short_model(name))
+                || this.model_source(project, root, text, name).is_some()
+        };
+        let mut is_model = is_model_name(self, &current);
+        let mut cur_fqn = if !is_model {
+            if steps.is_empty() {
+                return None;
+            }
+            container::resolve_class_fqn(text, &current)?
+        } else {
+            String::new()
+        };
         for step in steps {
+            if !is_model {
+                let own_fqn = scope_of(text)
+                    .class
+                    .and_then(|c| container::resolve_class_fqn(text, &c));
+                let seed = (own_fqn.as_deref() == Some(cur_fqn.as_str())).then_some(text);
+                let next_fqn = container::resolve_method_return_type(project, &cur_fqn, step)
+                    .map(|(f, _)| f)
+                    .or_else(|| {
+                        container::resolve_property_type_seeded(project, &cur_fqn, step, seed)
+                    })?;
+                if is_model_name(self, &next_fqn) {
+                    current = next_fqn;
+                    is_model = true;
+                } else {
+                    cur_fqn = next_fqn;
+                }
+                continue;
+            }
             if let Some((target, _)) =
                 self.resolve_relation_step(project, root, text, &current, step)
             {
                 current = target;
             }
         }
-        Some(current)
+        is_model.then_some(current)
     }
 
     fn closure_model(
@@ -1365,6 +1439,9 @@ impl Laravel {
         if model.contains('\\') {
             let clean = model.trim_start_matches('\\').to_owned();
             let (rel_path, src) = container::file_for_fqn(project, &clean)?;
+            if !container::is_eloquent_class(project, &clean, &src) {
+                return None;
+            }
             return Some((clean, project::join(root, &rel_path), src));
         }
         if let Some(path) = self
@@ -8074,5 +8151,70 @@ return new class extends Migration {
             "/project/database/migrations/2026_01_01_create_work_order_details.php"
         );
         assert_eq!(from_def[0].range.start.line, 9);
+    }
+
+    #[test]
+    fn cross_method_and_property_chains_resolve_eloquent_columns() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Models/WorkOrder.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nuse Illuminate\\Database\\Eloquent\\Relations\\HasMany;\nclass WorkOrder extends Model\n{\n    public function details(): HasMany\n    {\n        return $this->hasMany(WorkOrderDetail::class);\n    }\n}\n",
+        );
+        host.add_file(
+            "app/Models/WorkOrderDetail.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\n/**\n * @property string $content\n */\nclass WorkOrderDetail extends Model {}\n",
+        );
+        host.add_file(
+            "app/Services/WorkOrderService.php",
+            "<?php\nnamespace App\\Services;\nuse App\\Models\\WorkOrder;\nclass WorkOrderService\n{\n    public function find(int $id): ?WorkOrder { return WorkOrder::find($id); }\n    public static function fetch(int $id): WorkOrder { return WorkOrder::findOrFail($id); }\n}\n",
+        );
+        let src = r#"<?php
+namespace App\Http\Controllers;
+
+use App\Models\WorkOrder;
+use App\Services\WorkOrderService;
+
+class WorkOrderController
+{
+    public function __construct(
+        private WorkOrderService $workOrderService,
+        private WorkOrder $workOrder,
+    ) {}
+
+    public function handle(int $id, string $content, string $kind)
+    {
+        $this->workOrderService->find($id)->details()->create(['content' => $content]);
+        $this->workOrder->details()->create(['content' => $content]);
+        $fromStatic = WorkOrderService::fetch($id);
+        $fromStatic->details()->create(['content' => $content]);
+        $fromMatch = match ($kind) {
+            'a' => WorkOrder::find($id),
+            default => $this->workOrderService->find($id),
+        };
+        $fromMatch->details()->create(['content' => $content]);
+        $fromTap = tap(WorkOrder::find($id), fn ($w) => $w);
+        $fromTap->details()->create(['content' => $content]);
+    }
+}
+"#;
+        let d = doc("app/Http/Controllers/WorkOrderController.php", src);
+        let mut plugin = Laravel::default();
+        for needle in [
+            "workOrderService->find($id)->details()->create(['content'",
+            "workOrder->details()->create(['content'",
+            "$fromStatic->details()->create(['content'",
+            "$fromMatch->details()->create(['content'",
+            "$fromTap->details()->create(['content'",
+        ] {
+            let off = src.find(needle).unwrap() + needle.len() - 3;
+            let found = plugin.definition(&d, position(src, off));
+            assert_eq!(found.len(), 1, "{needle}: {found:?}");
+            assert_eq!(found[0].path, "/project/app/Models/WorkOrderDetail.php");
+            assert_eq!(found[0].range.start.line, 4);
+        }
     }
 }
