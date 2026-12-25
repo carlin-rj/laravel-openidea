@@ -1426,6 +1426,8 @@ impl Laravel {
             self.head_model(project, root, (text, arg.call_start), &head, &steps, 0)
         {
             arg.head = Some(model);
+        } else if let Some((table, _)) = eloquent::db_table_context(text, arg.call_start) {
+            arg.head = Some(format!("@table:{table}"));
         }
     }
 
@@ -2313,6 +2315,27 @@ impl Laravel {
         Some(current)
     }
 
+    fn model_for_table(&mut self, project: &Project, root: &str, table: &str) -> Option<String> {
+        let want = format!("table {table}");
+        self.cache
+            .get(RefKind::Model, project, root)
+            .iter()
+            .find(|e| e.detail.as_deref() == Some(want.as_str()))
+            .map(|e| e.key.clone())
+    }
+
+    fn resolve_table_alias(text: &str, call_start: usize, want: &mut Want) {
+        if let Want::Columns {
+            model: None,
+            table: Some(t),
+        } = want
+            && let Some((_, aliases)) = eloquent::db_table_context(text, call_start)
+            && let Some(real) = aliases.get(t.as_str())
+        {
+            *t = real.clone();
+        }
+    }
+
     fn columns_for_model(
         &mut self,
         project: &Project,
@@ -2321,6 +2344,10 @@ impl Laravel {
         model: Option<&str>,
         table: Option<&str>,
     ) -> Vec<Entry> {
+        let owned_model = model
+            .map(str::to_owned)
+            .or_else(|| table.and_then(|t| self.model_for_table(project, root, t)));
+        let model = owned_model.as_deref();
         let model_table = model.and_then(|m| self.model_table_in(project, root, caller_text, m));
         let resolved_table = table.map(str::to_owned).or_else(|| model_table.clone());
         let mut entries = Vec::new();
@@ -2635,7 +2662,10 @@ impl Laravel {
             self.infer_head(project, root, &doc.text, &mut arg);
         }
         let scope = scope_of(&doc.text);
-        let seg = refs::segment(&arg, cursor.checked_sub(arg.start)?, &scope)?;
+        let mut seg = refs::segment(&arg, cursor.checked_sub(arg.start)?, &scope)?;
+        if !blade {
+            Self::resolve_table_alias(&doc.text, arg.call_start, &mut seg.want);
+        }
         let key = arg
             .value
             .get(seg.start..seg.end)
@@ -3404,9 +3434,12 @@ impl Providers for Laravel {
         }
         let scope = scope_of(&doc.text);
         let within = cursor - arg.start;
-        let Some(seg) = refs::segment(&arg, within, &scope) else {
+        let Some(mut seg) = refs::segment(&arg, within, &scope) else {
             return Vec::new();
         };
+        if !blade {
+            Self::resolve_table_alias(&doc.text, arg.call_start, &mut seg.want);
+        }
         let (kind, entries) = self.resolve(&seg.want, &project, &root, doc);
         let start = (arg.start + seg.start).min(cursor);
         let quote = doc.text[..arg.start]
@@ -8216,5 +8249,65 @@ class WorkOrderController
             assert_eq!(found[0].path, "/project/app/Models/WorkOrderDetail.php");
             assert_eq!(found[0].range.start.line, 4);
         }
+    }
+
+    #[test]
+    fn db_table_columns_complete_and_jump_with_joins_and_aliases() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Models/WorkOrder.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\n/**\n * @property int $id\n * @property int $status\n */\nclass WorkOrder extends Model {}\n",
+        );
+        host.add_file(
+            "app/Models/WorkOrderDetail.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\n/**\n * @property int $id\n * @property string $content\n */\nclass WorkOrderDetail extends Model {}\n",
+        );
+        let src = r#"<?php
+use Illuminate\Support\Facades\DB;
+
+function query() {
+    DB::table('work_order_details')->select(['content'])->where('content', 'x')->get();
+    DB::table('work_orders as wo')
+        ->leftJoin('work_order_details as d', 'd.work_order_id', '=', 'wo.id')
+        ->select(['wo.status', 'd.content'])
+        ->get();
+    $q = DB::table('work_order_details');
+    $q->where('content', 'y')->get();
+}
+"#;
+        let d = doc("app/Http/Controllers/DbController.php", src);
+        let mut plugin = Laravel::default();
+
+        let direct = plugin.definition(&d, at(src, "select(['content'])", 10));
+        assert_eq!(direct.len(), 1, "{direct:?}");
+        assert_eq!(direct[0].path, "/project/app/Models/WorkOrderDetail.php");
+        assert_eq!(direct[0].range.start.line, 5);
+
+        let wo_status = plugin.definition(&d, at(src, "wo.status", 4));
+        assert_eq!(wo_status.len(), 1, "{wo_status:?}");
+        assert_eq!(wo_status[0].path, "/project/app/Models/WorkOrder.php");
+        assert_eq!(wo_status[0].range.start.line, 5);
+
+        let d_content = plugin.definition(&d, at(src, "d.content", 3));
+        assert_eq!(d_content.len(), 1, "{d_content:?}");
+        assert_eq!(d_content[0].path, "/project/app/Models/WorkOrderDetail.php");
+        assert_eq!(d_content[0].range.start.line, 5);
+
+        let split = plugin.definition(&d, at(src, "where('content', 'y')", 8));
+        assert_eq!(split.len(), 1, "{split:?}");
+        assert_eq!(split[0].path, "/project/app/Models/WorkOrderDetail.php");
+        assert_eq!(split[0].range.start.line, 5);
+
+        let complete_src = "<?php\nuse Illuminate\\Support\\Facades\\DB;\nDB::table('work_order_details')->where('');\n";
+        let got = plugin.completion(
+            &doc("app/Http/Controllers/DbController.php", complete_src),
+            at(complete_src, "where('", 7),
+            None,
+        );
+        assert!(labels(&got).contains(&"content"), "{:?}", labels(&got));
     }
 }
