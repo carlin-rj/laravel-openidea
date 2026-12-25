@@ -8309,4 +8309,31 @@ function show(int $id) {
         assert!(names.contains(&"full_title"), "{names:?}");
         assert!(names.contains(&"details_count"), "{names:?}");
     }
+
+    #[test]
+    fn unknown_column_inspection_uses_ide_helper_models_without_migrations() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Models/Invoice.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass Invoice extends Model {}\n",
+        );
+        host.add_file(
+            "_ide_helper_models.php",
+            "<?php\nnamespace App\\Models {\n    /**\n     * @property int $id\n     * @property string $invoice_number\n     * @property int $total_cents\n     */\n    class Invoice extends \\Eloquent {}\n}\n",
+        );
+        let src = "<?php\nuse App\\Models\\Invoice;\nInvoice::query()->where('invoice_number', 'A-1')->where('invoce_number', 'bad')->get();\n";
+        let mut plugin = Laravel::default();
+        let found = plugin.findings(&host.invocation().project().unwrap(), "/project", "/project/app/X.php", src);
+        let col_findings: Vec<_> = found
+            .iter()
+            .filter(|f| f.code == "laravel.unknown-column")
+            .collect();
+        assert_eq!(col_findings.len(), 1, "{col_findings:?}");
+        assert!(col_findings[0].message.contains("invoce_number"), "{col_findings:?}");
+        assert!(col_findings[0].message.contains("invoice_number"), "{col_findings:?}");
+    }
 }
