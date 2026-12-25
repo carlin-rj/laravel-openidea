@@ -311,17 +311,26 @@ const COLUMN_METHODS: [&str; 42] = [
     "wherejsoncontains",
 ];
 
-const COLUMN_KEY_METHODS: [&str; 10] = [
+const COLUMN_KEY_METHODS: [&str; 19] = [
     "create",
+    "createmany",
+    "createquietly",
     "update",
     "fill",
     "forcefill",
     "firstorcreate",
     "firstornew",
     "updateorcreate",
+    "updateorinsert",
     "where",
+    "orwhere",
     "make",
     "forcecreate",
+    "forcecreatequietly",
+    "insert",
+    "insertorignore",
+    "insertgetid",
+    "upsert",
 ];
 
 const RELATION_METHODS: [&str; 22] = [
@@ -355,7 +364,8 @@ const VERBS: [&str; 8] = [
 
 fn model_head(head: Option<&str>) -> Option<String> {
     let head = head?;
-    head.chars()
+    head.trim_start_matches('\\')
+        .chars()
         .next()
         .is_some_and(char::is_uppercase)
         .then(|| head.to_owned())
@@ -596,12 +606,29 @@ fn model_ctx(arg: &StringArg, name: &str) -> Option<(Ctx, usize, bool)> {
     if (arg.is_key || arg.in_array && !arg.after_arrow) && COLUMN_KEY_METHODS.contains(&name) {
         return Some((Ctx::Columns(Some(model)), arg.arg, true));
     }
+    if arg.arg == 0
+        && arg.in_array
+        && !arg.is_key
+        && matches!(name, "get" | "first" | "firstorfail" | "all")
+    {
+        return Some((Ctx::Columns(Some(model)), 0, true));
+    }
+    if arg.arg == 1
+        && arg.in_array
+        && !arg.is_key
+        && matches!(name, "find" | "findorfail" | "findmany")
+    {
+        return Some((Ctx::Columns(Some(model)), 1, true));
+    }
     if COLUMN_METHODS.contains(&name) {
-        let any_arg = matches!(name, "select" | "addselect" | "groupby" | "pluck");
+        if matches!(name, "select" | "addselect" | "groupby") {
+            return Some((Ctx::Columns(Some(model)), arg.arg, true));
+        }
+        let is_pluck = name == "pluck";
         return Some((
             Ctx::Columns(Some(model)),
-            if any_arg && arg.arg <= 1 { arg.arg } else { 0 },
-            any_arg || name == "wherein",
+            if is_pluck && arg.arg <= 1 { arg.arg } else { 0 },
+            is_pluck || name == "wherein",
         ));
     }
     None
@@ -859,6 +886,55 @@ fn relation_segment(model: String, value: &str, at: usize) -> Option<Segment> {
     })
 }
 
+fn column_segment(model: Option<String>, value: &str, at: usize) -> Option<Segment> {
+    if value.contains('(') {
+        return None;
+    }
+    let lower = value.to_ascii_lowercase();
+    let end = if let Some(as_pos) = lower.find(" as ") {
+        if at > as_pos {
+            return None;
+        }
+        value[..as_pos].trim_end().len()
+    } else if value.contains(' ') {
+        return None;
+    } else {
+        value.len()
+    };
+    let col_part = &value[..end];
+    if let Some(dot) = col_part.find('.') {
+        if col_part[dot + 1..].contains('.') {
+            return None;
+        }
+        if at > dot {
+            if &col_part[dot + 1..] == "*" {
+                return None;
+            }
+            let table = (!col_part[..dot].is_empty()).then(|| col_part[..dot].to_owned());
+            return Some(Segment {
+                want: Want::Columns { model, table },
+                start: dot + 1,
+                end,
+            });
+        } else if dot > 0 {
+            return Some(Segment {
+                want: Want::Kind(RefKind::Table),
+                start: 0,
+                end: dot,
+            });
+        }
+        return None;
+    }
+    if col_part == "*" {
+        return None;
+    }
+    Some(Segment {
+        want: Want::Columns { model, table: None },
+        start: 0,
+        end,
+    })
+}
+
 pub fn segment(arg: &StringArg, at: usize, scope: &Scope) -> Option<Segment> {
     let (ctx, position, arrays) = ctx_of(arg, scope)?;
     if arg.arg != position || arg.in_array && !arrays {
@@ -883,9 +959,7 @@ pub fn segment(arg: &StringArg, at: usize, scope: &Scope) -> Option<Segment> {
             rules_segment(value, at)
         }
         Ctx::Casts if !arg.is_key => casts_segment(value, at),
-        Ctx::Columns(model) if !value.contains(['.', ' ', '(']) => {
-            whole(Want::Columns { model, table: None })
-        }
+        Ctx::Columns(model) => column_segment(model, value, at),
         Ctx::Relations(model) => relation_segment(model, value, at),
         Ctx::Methods(class) if !arg.is_key => whole(Want::Methods(class)),
         Ctx::OpenApiRef if !arg.is_key => whole(Want::OpenApiRef),
@@ -1209,5 +1283,44 @@ mod tests {
                 path: vec![]
             })
         );
+    }
+
+    #[test]
+    fn supports_variadic_select_table_columns_aliases_and_create_variants() {
+        let text = "<?php\nWorkOrder::query()->select('a', 'b', 'c')->select(['items.col', 'name as n', '*'])->get(['id', 'title']);\nWorkOrder::find($id, ['id']);\nWorkOrder::insert(['content' => $c]);\nWorkOrder::createMany([['create_username' => 'u']]);\nWorkOrder::createQuietly(['from' => 1]);\n";
+        let args = args_in(text, false);
+        let scope = Scope::default();
+        let seg_at = |needle: &str, off: usize| {
+            let arg = args
+                .iter()
+                .find(|a| a.value == needle)
+                .unwrap_or_else(|| panic!("missing arg {needle}"));
+            let s = segment(arg, off, &scope)?;
+            Some((s.want, arg.value[s.start..s.end].to_owned()))
+        };
+        let col = |name: &str, table: Option<&str>| {
+            Some((
+                Want::Columns {
+                    model: Some("WorkOrder".into()),
+                    table: table.map(str::to_owned),
+                },
+                name.to_owned(),
+            ))
+        };
+        assert_eq!(seg_at("a", 1), col("a", None));
+        assert_eq!(seg_at("b", 1), col("b", None));
+        assert_eq!(seg_at("c", 1), col("c", None));
+        assert_eq!(
+            seg_at("items.col", 2),
+            Some((Want::Kind(RefKind::Table), "items".to_owned()))
+        );
+        assert_eq!(seg_at("items.col", 7), col("col", Some("items")));
+        assert_eq!(seg_at("name as n", 2), col("name", None));
+        assert_eq!(seg_at("name as n", 8), None);
+        assert_eq!(seg_at("*", 1), None);
+        assert_eq!(seg_at("title", 2), col("title", None));
+        assert_eq!(seg_at("content", 2), col("content", None));
+        assert_eq!(seg_at("create_username", 2), col("create_username", None));
+        assert_eq!(seg_at("from", 2), col("from", None));
     }
 }

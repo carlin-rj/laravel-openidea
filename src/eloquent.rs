@@ -1,6 +1,6 @@
 use crate::php::{Kind, Token, tokenize};
 
-const SINGLE: [&str; 16] = [
+const SINGLE: [&str; 18] = [
     "find",
     "findOrFail",
     "findOrNew",
@@ -11,7 +11,9 @@ const SINGLE: [&str; 16] = [
     "firstWhere",
     "sole",
     "create",
+    "createQuietly",
     "forceCreate",
+    "forceCreateQuietly",
     "make",
     "updateOrCreate",
     "findSole",
@@ -287,24 +289,7 @@ fn named_function_header(tokens: &[Token], before_brace: usize) -> Option<usize>
     None
 }
 
-fn trim_expr(text: &str, tokens: &[Token], mut from: usize, mut end: usize) -> (usize, usize) {
-    let mut depth = 0i32;
-    for (k, tok) in tokens.iter().enumerate().take(end).skip(from) {
-        match tok.kind {
-            Kind::Open(_) => depth += 1,
-            Kind::Close(_) => depth -= 1,
-            Kind::Other
-                if depth == 0
-                    && text
-                        .get(tok.start..tok.end)
-                        .is_some_and(|s| s.starts_with('?')) =>
-            {
-                end = k;
-                break;
-            }
-            _ => {}
-        }
-    }
+fn strip_parens(tokens: &[Token], mut from: usize, mut end: usize) -> (usize, usize) {
     while end > from + 1 && tokens[from].kind == Kind::Open('(') {
         let mut d = 0i32;
         let mut matched = None;
@@ -329,6 +314,27 @@ fn trim_expr(text: &str, tokens: &[Token], mut from: usize, mut end: usize) -> (
         }
     }
     (from, end)
+}
+
+fn trim_expr(text: &str, tokens: &[Token], from: usize, mut end: usize) -> (usize, usize) {
+    let mut depth = 0i32;
+    for (k, tok) in tokens.iter().enumerate().take(end).skip(from) {
+        match tok.kind {
+            Kind::Open(_) => depth += 1,
+            Kind::Close(_) => depth -= 1,
+            Kind::Other
+                if depth == 0
+                    && text
+                        .get(tok.start..tok.end)
+                        .is_some_and(|s| s.starts_with('?')) =>
+            {
+                end = k;
+                break;
+            }
+            _ => {}
+        }
+    }
+    strip_parens(tokens, from, end)
 }
 
 fn enclosing_open_paren(tokens: &[Token], before: usize) -> Option<usize> {
@@ -411,8 +417,90 @@ fn chain_from(
     Some((base, path))
 }
 
+fn is_qmark(text: &str, tok: &Token) -> bool {
+    tok.kind == Kind::Other && text.get(tok.start..tok.end) == Some("?")
+}
+
+fn is_double_qmark(text: &str, tokens: &[Token], k: usize) -> bool {
+    tokens
+        .get(k)
+        .zip(tokens.get(k + 1))
+        .is_some_and(|(a, b)| is_qmark(text, a) && is_qmark(text, b) && a.end == b.start)
+}
+
+fn is_concrete_origin(o: &Option<Origin>) -> bool {
+    matches!(o, Some(Origin::Class { .. } | Origin::Query { .. }))
+}
+
+fn merge_branch_origins(left: Option<Origin>, right: Option<Origin>) -> Option<Origin> {
+    if is_concrete_origin(&left) {
+        left
+    } else if is_concrete_origin(&right) {
+        right
+    } else {
+        left.or(right)
+    }
+}
+
 fn statement_origin(text: &str, tokens: &[Token], from: usize, end: usize) -> Option<Origin> {
-    let (from, end) = trim_expr(text, tokens, from, end);
+    let (from, end) = strip_parens(tokens, from, end);
+    if from >= end {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut k = from;
+    while k < end {
+        let tok = &tokens[k];
+        match tok.kind {
+            Kind::Open(_) => depth += 1,
+            Kind::Close(_) => depth -= 1,
+            Kind::Other if depth == 0 && is_qmark(text, tok) => {
+                if is_double_qmark(text, tokens, k) {
+                    let left = statement_origin(text, tokens, from, k);
+                    let right = statement_origin(text, tokens, k + 2, end);
+                    return merge_branch_origins(left, right);
+                }
+                if tokens.get(k + 1).is_some_and(|t| t.kind == Kind::Colon) {
+                    let left = statement_origin(text, tokens, from, k);
+                    let right = statement_origin(text, tokens, k + 2, end);
+                    return merge_branch_origins(left, right);
+                }
+                let mut tdepth = 0usize;
+                let mut bdepth = 0i32;
+                let mut j = k + 1;
+                while j < end {
+                    match tokens[j].kind {
+                        Kind::Open(_) => bdepth += 1,
+                        Kind::Close(_) => bdepth -= 1,
+                        Kind::Other if bdepth == 0 && is_qmark(text, &tokens[j]) => {
+                            if is_double_qmark(text, tokens, j) {
+                                j += 2;
+                                continue;
+                            }
+                            if tokens.get(j + 1).is_some_and(|t| t.kind == Kind::Colon) {
+                                j += 2;
+                                continue;
+                            }
+                            tdepth += 1;
+                        }
+                        Kind::Colon if bdepth == 0 => {
+                            if tdepth == 0 {
+                                let then_o = statement_origin(text, tokens, k + 1, j);
+                                let else_o = statement_origin(text, tokens, j + 1, end);
+                                return merge_branch_origins(then_o, else_o);
+                            }
+                            tdepth -= 1;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                return None;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
     let first = tokens.get(from)?;
     if ident(tokens, from) == Some("new") {
         return Some(Origin::Class {
@@ -480,20 +568,103 @@ fn statement_origin(text: &str, tokens: &[Token], from: usize, end: usize) -> Op
     })
 }
 
+fn docblock_class(ty: &str) -> Option<String> {
+    for part in ty.split('|') {
+        let clean = part.trim().trim_start_matches('?');
+        if clean.is_empty()
+            || clean.contains(['[', '<', '{', '('])
+            || matches!(
+                clean.to_ascii_lowercase().as_str(),
+                "null"
+                    | "mixed"
+                    | "bool"
+                    | "boolean"
+                    | "false"
+                    | "true"
+                    | "int"
+                    | "integer"
+                    | "float"
+                    | "double"
+                    | "string"
+                    | "array"
+                    | "object"
+                    | "callable"
+                    | "iterable"
+                    | "void"
+                    | "never"
+            )
+        {
+            continue;
+        }
+        let s = short(clean);
+        if s.chars().next().is_some_and(char::is_uppercase) {
+            return Some(s);
+        }
+    }
+    None
+}
+
 fn docblock(text: &str, var: &str) -> Option<String> {
     let needle = format!("${var}");
     let mut found = None;
     for line in text.lines() {
         let line = line.trim();
-        let Some(rest) = line.find("@var ").map(|i| line[i + 5..].trim_start()) else {
-            continue;
-        };
-        let mut parts = rest.split_whitespace();
-        let (Some(class), Some(name)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        if name == needle && !class.contains(['|', '[', '<']) {
-            found = Some(short(class));
+        for tag in ["@var ", "@param "] {
+            let Some(rest) = line.find(tag).map(|i| line[i + tag.len()..].trim_start()) else {
+                continue;
+            };
+            let mut parts = rest.split_whitespace();
+            let (Some(first), Some(second)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let class_part = if second == needle {
+                Some(first)
+            } else if tag == "@var " && first == needle {
+                Some(second)
+            } else {
+                None
+            };
+            if let Some(ty) = class_part
+                && let Some(cls) = docblock_class(ty)
+            {
+                found = Some(cls);
+            }
+        }
+    }
+    found
+}
+
+fn param_type_before(text: &str, tokens: &[Token], var_idx: usize) -> Option<String> {
+    if var_idx == 0 {
+        return None;
+    }
+    let mut i = var_idx;
+    let mut found = None;
+    while i > 0 {
+        i -= 1;
+        let tok = &tokens[i];
+        match &tok.kind {
+            Kind::Ident(c) => {
+                if matches!(
+                    c.to_ascii_lowercase().as_str(),
+                    "return" | "echo" | "new" | "throw" | "yield" | "as" | "case" | "instanceof"
+                ) {
+                    break;
+                }
+                if c.trim_start_matches(['?', '\\'])
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_uppercase)
+                {
+                    found = Some(short(c));
+                }
+            }
+            Kind::Other
+                if matches!(
+                    text.get(tok.start..tok.end),
+                    Some("|") | Some("?") | Some("&")
+                ) => {}
+            _ => break,
         }
     }
     found
@@ -509,15 +680,9 @@ pub fn origin(text: &str, cursor: usize, var: &str) -> Option<Origin> {
         if !is_var(t) {
             continue;
         }
-        if let Some(class) = ident(&tokens, i.wrapping_sub(1)).filter(|c| {
-            c.trim_start_matches(['?', '\\'])
-                .chars()
-                .next()
-                .is_some_and(char::is_uppercase)
-        }) && i > 0
-        {
+        if let Some(class) = param_type_before(text, &tokens, i) {
             found = Some(Origin::Class {
-                name: short(class),
+                name: class,
                 many: false,
             });
             continue;
@@ -528,6 +693,10 @@ pub fn origin(text: &str, cursor: usize, var: &str) -> Option<Origin> {
             for (k, tok) in tokens.iter().enumerate().skip(i + 2) {
                 match tok.kind {
                     Kind::Open(_) => depth += 1,
+                    Kind::Close(_) if depth == 0 => {
+                        end = k;
+                        break;
+                    }
                     Kind::Close(_) => depth -= 1,
                     Kind::Semicolon if depth == 0 => {
                         end = k;
@@ -594,15 +763,37 @@ pub fn origin(text: &str, cursor: usize, var: &str) -> Option<Origin> {
             many: false,
         });
     }
+    if scope > 0 {
+        let header_start = text[..scope].rfind(['}', ';']).map_or(0, |i| i + 1);
+        let pre = &text[header_start..scope];
+        if let Some(open) = pre.rfind("/**")
+            && let Some(close) = pre[open..].find("*/")
+            && let Some(class) = docblock(&pre[open..open + close + 2], var)
+        {
+            return Some(Origin::Class {
+                name: class,
+                many: false,
+            });
+        }
+    }
     found
 }
 
-const RELATED_QUERIES: [&str; 9] = [
+const RELATED_QUERIES: [&str; 18] = [
     "wherehas",
     "orwherehas",
     "wheredoesnthave",
     "orwheredoesnthave",
     "withwherehas",
+    "with",
+    "load",
+    "loadmissing",
+    "withcount",
+    "withexists",
+    "withsum",
+    "withavg",
+    "withmax",
+    "withmin",
     "has",
     "orhas",
     "doesnthave",
@@ -712,11 +903,18 @@ pub fn closure_param(text: &str, cursor: usize, var: &str) -> Option<ClosurePara
             if !still_open(&tokens, open, k) {
                 continue;
             }
-            if k >= 2
-                && tokens[k - 1].kind == Kind::DoubleArrow
-                && let Kind::Str { value, .. } = &tokens[k - 2].kind
+            let key_pos = if k >= 1
+                && ident(&tokens, k - 1).is_some_and(|w| w.eq_ignore_ascii_case("static"))
             {
-                key = Some(value.clone());
+                k - 1
+            } else {
+                k
+            };
+            if key_pos >= 2
+                && tokens[key_pos - 1].kind == Kind::DoubleArrow
+                && let Kind::Str { value, .. } = &tokens[key_pos - 2].kind
+            {
+                key = Some(value.split(':').next().unwrap_or(value).to_owned());
             }
             let Some(outer) = enclosing_open(&tokens, open) else {
                 continue;
@@ -737,9 +935,10 @@ pub fn closure_param(text: &str, cursor: usize, var: &str) -> Option<ClosurePara
             (Some(key), true)
         } else if RELATED_QUERIES.contains(&name.as_str()) {
             match &tokens.get(open + 1).map(|t| &t.kind) {
-                Some(Kind::Str { value, .. }) if tokens[open + 2].start < tokens[k].start => {
-                    (Some(value.clone()), true)
-                }
+                Some(Kind::Str { value, .. }) if tokens[open + 2].start < tokens[k].start => (
+                    Some(value.split(':').next().unwrap_or(value).to_owned()),
+                    true,
+                ),
                 _ => continue,
             }
         } else if SAME_QUERIES.contains(&name.as_str()) {
@@ -793,17 +992,38 @@ pub fn phpdoc_properties(text: &str) -> Vec<(String, String, usize)> {
                     continue;
                 }
                 let rest_trimmed = after.trim_start();
-                let mut parts = rest_trimmed.split_whitespace();
-                let (Some(ty), Some(var)) = (parts.next(), parts.next()) else {
-                    break;
-                };
-                if let Some(name) = var.strip_prefix('$')
-                    && !name.is_empty()
-                    && name.chars().all(is_word)
-                {
-                    let var_pos = body[after_idx..].find(var).unwrap_or(0);
-                    let name_offset = offset + trimmed_start + after_idx + var_pos + 1;
-                    out.push((name.to_owned(), ty.to_owned(), name_offset));
+                let rest_offset = body.len() - rest_trimmed.len();
+                let mut byte_in_rest = 0usize;
+                let mut matched = None;
+                while byte_in_rest < rest_trimmed.len() {
+                    let slice = &rest_trimmed[byte_in_rest..];
+                    let ws_len = slice
+                        .find(|c: char| !c.is_whitespace())
+                        .unwrap_or(slice.len());
+                    byte_in_rest += ws_len;
+                    if byte_in_rest >= rest_trimmed.len() {
+                        break;
+                    }
+                    let tok_start = byte_in_rest;
+                    let tok_slice = &rest_trimmed[tok_start..];
+                    let tok_len = tok_slice
+                        .find(char::is_whitespace)
+                        .unwrap_or(tok_slice.len());
+                    let tok = &tok_slice[..tok_len];
+                    if let Some(name) = tok.strip_prefix('$')
+                        && !name.is_empty()
+                        && name.chars().all(is_word)
+                    {
+                        let ty = rest_trimmed[..tok_start].trim();
+                        let ty = if ty.is_empty() { "mixed" } else { ty };
+                        let name_offset = offset + trimmed_start + rest_offset + tok_start + 1;
+                        matched = Some((name.to_owned(), ty.to_owned(), name_offset));
+                        break;
+                    }
+                    byte_in_rest += tok_len;
+                }
+                if let Some(entry) = matched {
+                    out.push(entry);
                 }
                 break;
             }
@@ -811,6 +1031,88 @@ pub fn phpdoc_properties(text: &str) -> Vec<(String, String, usize)> {
         offset += line.len();
     }
     out
+}
+
+/// Extract `@property`, `@property-read`, and `@property-write` declarations for a model
+/// from a `barryvdh/laravel-ide-helper` `_ide_helper_models.php` file.
+/// Returns `(name_without_dollar, type_str, full_file_byte_offset_of_name)`.
+pub fn ide_helper_properties(text: &str, fqn: &str, short: &str) -> Vec<(String, String, usize)> {
+    let target_fqn = fqn.trim_start_matches('\\');
+    let has_ns = target_fqn.contains('\\');
+    let mut best_doc: Option<(usize, usize)> = None;
+
+    for class_name in [short.to_owned(), format!("IdeHelper{short}")] {
+        let needle = format!("class {class_name}");
+        let mut from = 0usize;
+        while let Some(pos) = text[from..].find(&needle) {
+            let abs = from + pos;
+            from = abs + needle.len();
+            let before_ok = abs == 0 || !text[..abs].chars().next_back().is_some_and(is_word);
+            let after_ok = text[abs + needle.len()..]
+                .chars()
+                .next()
+                .is_none_or(|c| !is_word(c));
+            if !before_ok || !after_ok {
+                continue;
+            }
+            let prefix = &text[..abs];
+            let trimmed = prefix.trim_end();
+            let mut doc_end = trimmed.len();
+            loop {
+                let before = trimmed[..doc_end].trim_end();
+                if let Some(word) = ["abstract", "final", "readonly"]
+                    .into_iter()
+                    .find(|w| before.ends_with(w))
+                    && before[..before.len() - word.len()]
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| !is_word(c))
+                {
+                    doc_end = before.len() - word.len();
+                    continue;
+                }
+                doc_end = before.len();
+                break;
+            }
+            let Some(doc_open) = trimmed[..doc_end]
+                .strip_suffix("*/")
+                .and_then(|s| s.rfind("/**"))
+            else {
+                continue;
+            };
+            let ns = text[..abs]
+                .rfind("namespace ")
+                .and_then(|ns_pos| {
+                    let rest = &text[ns_pos + "namespace ".len()..];
+                    let end = rest.find(['{', ';'])?;
+                    Some(rest[..end].trim().trim_start_matches('\\'))
+                })
+                .unwrap_or("");
+            let candidate_fqn = if ns.is_empty() {
+                short.to_owned()
+            } else {
+                format!("{ns}\\{short}")
+            };
+            if has_ns && candidate_fqn.eq_ignore_ascii_case(target_fqn) {
+                return phpdoc_properties(&text[doc_open..doc_end])
+                    .into_iter()
+                    .map(|(n, ty, off)| (n, ty, doc_open + off))
+                    .collect();
+            }
+            if best_doc.is_none() {
+                best_doc = Some((doc_open, doc_end));
+            }
+        }
+    }
+
+    best_doc
+        .map(|(doc_open, doc_end)| {
+            phpdoc_properties(&text[doc_open..doc_end])
+                .into_iter()
+                .map(|(n, ty, off)| (n, ty, doc_open + off))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Extract literal field names from `$fillable = [...]` or `#[Fillable([...])]`
@@ -852,6 +1154,133 @@ pub fn fillable_fields(text: &str) -> Vec<(String, usize)> {
                 }
                 Kind::Str { value, .. } if depth == 1 && !value.is_empty() => {
                     out.push((value.clone(), tok.start));
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Extract literal cast keys and expressions from `$casts = [...]` or `function casts(): array { return [...]; }`
+/// along with the full-document byte offset of each key inside the string literal.
+pub fn cast_fields(text: &str) -> Vec<(String, String, usize)> {
+    if !text.contains("casts") {
+        return Vec::new();
+    }
+    let tokens = tokenize(text, 0, text.len());
+    let mut out = Vec::new();
+    let mut push_array = |open: usize| {
+        let mut depth = 0i32;
+        let mut i = open;
+        while i < tokens.len() {
+            match &tokens[i].kind {
+                Kind::Open('[') => depth += 1,
+                Kind::Close(']') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Kind::Str { value, .. }
+                    if depth == 1
+                        && !value.is_empty()
+                        && tokens
+                            .get(i + 1)
+                            .is_some_and(|t| t.kind == Kind::DoubleArrow) =>
+                {
+                    let start = tokens.get(i + 2).map_or(tokens[i].end, |t| t.start);
+                    let mut end = start;
+                    let mut j = i + 2;
+                    let mut d = 0i32;
+                    while j < tokens.len() {
+                        match tokens[j].kind {
+                            Kind::Open(_) => d += 1,
+                            Kind::Close(_) if d == 0 => break,
+                            Kind::Close(_) => d -= 1,
+                            Kind::Comma if d == 0 => break,
+                            _ => {}
+                        }
+                        end = tokens[j].end;
+                        j += 1;
+                    }
+                    let expr = text.get(start..end).unwrap_or("").trim().to_owned();
+                    out.push((value.clone(), expr, tokens[i].start));
+                    i = j;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    };
+    for i in 0..tokens.len() {
+        if matches!(&tokens[i].kind, Kind::Var(v) if v == "casts")
+            && tokens.get(i + 1).is_some_and(|t| t.kind == Kind::Assign)
+            && tokens.get(i + 2).is_some_and(|t| t.kind == Kind::Open('['))
+        {
+            push_array(i + 2);
+        } else if ident(&tokens, i).is_some_and(|w| w.eq_ignore_ascii_case("function"))
+            && ident(&tokens, i + 1).is_some_and(|w| w == "casts")
+            && let Some(body_open) =
+                (i + 2..tokens.len()).find(|&k| tokens[k].kind == Kind::Open('{'))
+        {
+            let mut depth = 0i32;
+            for k in body_open..tokens.len() {
+                match tokens[k].kind {
+                    Kind::Open('{') => depth += 1,
+                    Kind::Close('}') => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ if depth == 1
+                        && ident(&tokens, k).is_some_and(|w| w.eq_ignore_ascii_case("return"))
+                        && tokens.get(k + 1).is_some_and(|t| t.kind == Kind::Open('[')) =>
+                    {
+                        push_array(k + 1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Extract literal string elements from `$hidden`, `$visible`, and `$dates` array properties
+/// along with the property label and full-document byte offset inside the string literal.
+pub fn attribute_list_fields(text: &str) -> Vec<(String, &'static str, usize)> {
+    if !text.contains("hidden") && !text.contains("visible") && !text.contains("dates") {
+        return Vec::new();
+    }
+    let tokens = tokenize(text, 0, text.len());
+    let mut out = Vec::new();
+    for i in 0..tokens.len() {
+        let label = match &tokens[i].kind {
+            Kind::Var(v) if v == "hidden" => "hidden",
+            Kind::Var(v) if v == "visible" => "visible",
+            Kind::Var(v) if v == "dates" => "dates",
+            _ => continue,
+        };
+        if !tokens.get(i + 1).is_some_and(|t| t.kind == Kind::Assign)
+            || !tokens.get(i + 2).is_some_and(|t| t.kind == Kind::Open('['))
+        {
+            continue;
+        }
+        let mut depth = 0usize;
+        for tok in tokens.iter().skip(i + 2) {
+            match &tok.kind {
+                Kind::Open('[') => depth += 1,
+                Kind::Close(']') => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Kind::Str { value, .. } if depth == 1 && !value.is_empty() && value != "*" => {
+                    out.push((value.clone(), label, tok.start));
                 }
                 _ => {}
             }
@@ -937,8 +1366,8 @@ mod tests {
     use super::*;
 
     fn access(text: &str) -> Option<(Base, Vec<String>, String)> {
-        let cursor = text.find('|').unwrap();
-        let text = text.replace('|', "");
+        let cursor = text.rfind('|').unwrap();
+        let text = format!("{}{}", &text[..cursor], &text[cursor + 1..]);
         let a = access_at(&text, cursor, false)?;
         Some((a.base, a.path, text[a.start..a.end].to_owned()))
     }
@@ -1010,8 +1439,8 @@ mod tests {
     #[test]
     fn infers_where_variables_come_from() {
         let text = "<?php\nclass C {\n    public function store(PlaceOrderRequest $request, ?Shop $shop)\n    {\n        $order = Order::create(['user_id' => $request->user()->id, 'total' => 0]);\n        $list = Order::query()->where('a', 1)->get();\n        $builder = Order::query()->where('a', 1);\n        $user = $order->user;\n        foreach ($order->items as $item) {}\n        foreach ($list as $key => $row) {}\n        /** @var \\App\\Models\\Product $product */\n        $product = app('x');\n        $fresh = new \\App\\Models\\Review();\n        |\n    }\n}\n";
-        let cursor = text.find('|').unwrap();
-        let text = text.replace('|', "");
+        let cursor = text.rfind('|').unwrap();
+        let text = format!("{}{}", &text[..cursor], &text[cursor + 1..]);
         let class = |name: &str, many: bool| {
             Some(Origin::Class {
                 name: name.into(),
@@ -1093,8 +1522,8 @@ class ProductController
     }
 }
 "#;
-        let cursor = text.find('|').unwrap();
-        let text = text.replace('|', "");
+        let cursor = text.rfind('|').unwrap();
+        let text = format!("{}{}", &text[..cursor], &text[cursor + 1..]);
         let class = |name: &str, many: bool| {
             Some(Origin::Class {
                 name: name.into(),
@@ -1176,5 +1605,189 @@ class ProductImage extends Model
             })
             .collect();
         assert_eq!(fillable, ["attr_a", "attr_b", "url", "sort_order"]);
+    }
+
+    #[test]
+    fn extracts_casts_and_attribute_lists_with_offsets() {
+        let model = r#"<?php
+class WorkOrderDetail extends Model
+{
+    protected $hidden = ['secret', '*'];
+    protected $visible = ['content'];
+    protected $dates = ['replied_at'];
+    protected $casts = ['is_last' => 'boolean'];
+    protected function casts(): array
+    {
+        return ['from' => 'integer'];
+    }
+}
+"#;
+        let casts: Vec<(String, String)> = cast_fields(model)
+            .into_iter()
+            .map(|(k, v, off)| {
+                assert_eq!(&model[off..off + k.len()], k);
+                (k, v)
+            })
+            .collect();
+        assert_eq!(
+            casts,
+            [
+                ("is_last".into(), "boolean".into()),
+                ("from".into(), "integer".into()),
+            ]
+        );
+        let lists: Vec<(String, &str)> = attribute_list_fields(model)
+            .into_iter()
+            .map(|(k, label, off)| {
+                assert_eq!(&model[off..off + k.len()], k);
+                (k, label)
+            })
+            .collect();
+        assert_eq!(
+            lists,
+            [
+                ("secret".into(), "hidden"),
+                ("content".into(), "visible"),
+                ("replied_at".into(), "dates"),
+            ]
+        );
+    }
+
+    #[test]
+    fn docblock_supports_unions_reversed_order_and_param() {
+        let text = r#"<?php
+/**
+ * @param WorkOrder|null $order
+ */
+function handle($order) {
+    /** @var $detail WorkOrderDetail */
+    $detail = foo();
+    /** @var null|\App\Entities\AddServiceCost $cost */
+    $cost = bar();
+    |
+}
+"#;
+        let cursor = text.rfind('|').unwrap();
+        let text = format!("{}{}", &text[..cursor], &text[cursor + 1..]);
+        let class = |name: &str| {
+            Some(Origin::Class {
+                name: name.into(),
+                many: false,
+            })
+        };
+        assert_eq!(origin(&text, cursor, "order"), class("WorkOrder"));
+        assert_eq!(origin(&text, cursor, "detail"), class("WorkOrderDetail"));
+        assert_eq!(origin(&text, cursor, "cost"), class("AddServiceCost"));
+    }
+
+    #[test]
+    fn closure_param_supports_static_callbacks_two_arg_with_and_column_suffix() {
+        let cases = [
+            (
+                "<?php\nWorkOrder::query()->with(['addServiceCost:id,yc_add_service_id' => static function ($query) {\n    $query->select(['|yc_add_service_id']);\n}]);\n",
+                "WorkOrder",
+                Some("addServiceCost"),
+            ),
+            (
+                "<?php\nWorkOrder::query()->with('discounts', fn ($q) => $q->orderBy('|id', 'desc'));\n",
+                "WorkOrder",
+                Some("discounts"),
+            ),
+        ];
+        for (raw, head, related) in cases {
+            let cursor = raw.find('|').unwrap();
+            let text = raw.replacen('|', "", 1);
+            let var = if raw.contains("$query") { "query" } else { "q" };
+            let param = closure_param(&text, cursor, var).expect(raw);
+            assert_eq!(param.head, head);
+            assert_eq!(param.related.as_deref(), related);
+            assert!(param.builder);
+        }
+    }
+
+    #[test]
+    fn infers_ternary_elvis_null_coalesce_union_param_and_if_assign() {
+        let text = r#"<?php
+function reply(WorkOrder|int $id, $existing, array $cache) {
+    $a = is_int($id) ? WorkOrder::query()->find($id) : $id;
+    $b = $id instanceof WorkOrder ? $id : WorkOrder::query()->find($id);
+    $c = $existing ?: WorkOrder::find($id);
+    $d = $cache[$id] ?? WorkOrder::find($id);
+    if (!$e = WorkOrder::find($id)) {
+        return;
+    }
+    |
+}
+"#;
+        let cursor = text.rfind('|').unwrap();
+        let text = format!("{}{}", &text[..cursor], &text[cursor + 1..]);
+        let class = Some(Origin::Class {
+            name: "WorkOrder".into(),
+            many: false,
+        });
+        assert_eq!(origin(&text, cursor, "id"), class);
+        for var in ["a", "b", "c", "d", "e"] {
+            assert_eq!(origin(&text, cursor, var), class, "{var}");
+        }
+    }
+
+    #[test]
+    fn phpdoc_properties_and_ide_helper_models() {
+        let model = "<?php\n/**\n * @property array<string, mixed>|null $meta\n * @property string $content\n */\nclass X {}\n";
+        let props: Vec<(String, String)> = phpdoc_properties(model)
+            .into_iter()
+            .map(|(n, ty, off)| {
+                assert_eq!(&model[off..off + n.len()], n);
+                (n, ty)
+            })
+            .collect();
+        assert_eq!(
+            props,
+            [
+                ("meta".into(), "array<string, mixed>|null".into()),
+                ("content".into(), "string".into()),
+            ]
+        );
+
+        let helper = r#"<?php
+namespace App\Models {
+    /**
+     * @property int $id
+     * @property string $wrong_ns
+     */
+    class WorkOrderDetail extends \Eloquent {}
+}
+namespace App\Entities {
+    /**
+     * @property int $id
+     * @property string $content
+     * @property int $wms_visible
+     */
+    class WorkOrderDetail extends \Eloquent {}
+    /**
+     * @property string $status
+     */
+    class IdeHelperWorkOrder {}
+}
+"#;
+        let detail_props: Vec<String> =
+            ide_helper_properties(helper, "App\\Entities\\WorkOrderDetail", "WorkOrderDetail")
+                .into_iter()
+                .map(|(n, _, off)| {
+                    assert_eq!(&helper[off..off + n.len()], n);
+                    n
+                })
+                .collect();
+        assert_eq!(detail_props, ["id", "content", "wms_visible"]);
+
+        let order_props: Vec<String> =
+            ide_helper_properties(helper, "App\\Entities\\WorkOrder", "WorkOrder")
+                .into_iter()
+                .map(|(n, _, off)| {
+                    assert_eq!(&helper[off..off + n.len()], n);
+                    n
+                })
+                .collect();
+        assert_eq!(order_props, ["status"]);
     }
 }
