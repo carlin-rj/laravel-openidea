@@ -1662,14 +1662,28 @@ impl Laravel {
         {
             return Some(object_items(&members, typed, replace));
         }
-        let (model, shape) = self.chain_of(
+        let (model, shape) = match self.chain_of(
             project,
             root,
             (&doc.text, cursor),
             &access.base,
             &access.path,
             0,
-        )?;
+        ) {
+            Some(found) => found,
+            None => {
+                if access.path.is_empty()
+                    && let eloquent::Base::Var(var) = &access.base
+                    && let Some(eloquent::Origin::Class { name, many: false }) =
+                        eloquent::origin(&doc.text, cursor, var)
+                    && let Some(fields) =
+                        container::form_request_fields(project, root, &doc.text, &name)
+                {
+                    return Some(items(RefKind::Column, &fields, typed, replace));
+                }
+                return None;
+            }
+        };
         match shape {
             Shape::Many => {
                 let framework = self.cache.framework(root);
@@ -2315,14 +2329,29 @@ impl Laravel {
     ) -> Option<Vec<Location>> {
         let access = eloquent::access_at(&doc.text, cursor, true)?;
         let word = doc.text[access.start..access.end].to_owned();
-        let (model, many) = self.model_of(
+        let (model, many) = match self.model_of(
             project,
             root,
             (&doc.text, cursor),
             &access.base,
             &access.path,
             0,
-        )?;
+        ) {
+            Some(found) => found,
+            None => {
+                if access.path.is_empty()
+                    && let eloquent::Base::Var(var) = &access.base
+                    && let Some(eloquent::Origin::Class { name, many: false }) =
+                        eloquent::origin(&doc.text, cursor, var)
+                    && let Some(fields) =
+                        container::form_request_fields(project, root, &doc.text, &name)
+                    && let Some(entry) = fields.into_iter().find(|e| e.key == word)
+                {
+                    return Some(vec![entry.location]);
+                }
+                return None;
+            }
+        };
         if many {
             return None;
         }
@@ -8335,5 +8364,88 @@ function show(int $id) {
         assert_eq!(col_findings.len(), 1, "{col_findings:?}");
         assert!(col_findings[0].message.contains("invoce_number"), "{col_findings:?}");
         assert!(col_findings[0].message.contains("invoice_number"), "{col_findings:?}");
+    }
+
+    #[test]
+    fn discovers_nwidart_v11_models_and_resolves_form_request_properties() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file("modules_statuses.json", r#"{"WorkOrder": true}"#);
+        host.add_file(
+            "Modules/WorkOrder/app/Models/OrderItem.php",
+            "<?php\nnamespace Modules\\WorkOrder\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\n/**\n * @property int $qty\n */\nclass OrderItem extends Model {}\n",
+        );
+        host.add_file(
+            "app/Model/LegacyOrder.php",
+            "<?php\nnamespace App\\Model;\nuse Illuminate\\Database\\Eloquent\\Model;\n/**\n * @property string $order_no\n */\nclass LegacyOrder extends Model {}\n",
+        );
+        host.add_file(
+            "app/Http/Requests/StoreWorkOrderRequest.php",
+            r#"<?php
+namespace App\Http\Requests;
+
+use Illuminate\Foundation\Http\FormRequest;
+
+class StoreWorkOrderRequest extends FormRequest
+{
+    public function rules(): array
+    {
+        return [
+            'order_id' => ['required', 'integer'],
+            'remark' => 'nullable|string',
+        ];
+    }
+}
+"#,
+        );
+        let src = r#"<?php
+namespace App\Http\Controllers;
+
+use App\Http\Requests\StoreWorkOrderRequest;
+use App\Model\LegacyOrder;
+use Modules\WorkOrder\Models\OrderItem;
+
+class OrderController
+{
+    public function store(StoreWorkOrderRequest $request)
+    {
+        $id = $request->order_id;
+        $request->
+        OrderItem::query()->where('qty', 1)->get();
+        LegacyOrder::query()->where('order_no', 'L1')->get();
+    }
+}
+"#;
+        let d = doc("app/Http/Controllers/OrderController.php", src);
+        let mut plugin = Laravel::default();
+
+        let req_def = plugin.definition(&d, at(src, "->order_id", 4));
+        assert_eq!(req_def.len(), 1, "{req_def:?}");
+        assert_eq!(
+            req_def[0].path,
+            "/project/app/Http/Requests/StoreWorkOrderRequest.php"
+        );
+        assert_eq!(req_def[0].range.start.line, 10);
+
+        let req_items = plugin.completion(&d, at(src, "$request->\n", 10), Some(">"));
+        let req_names = labels(&req_items);
+        assert!(req_names.contains(&"order_id"), "{req_names:?}");
+        assert!(req_names.contains(&"remark"), "{req_names:?}");
+
+        let item_def = plugin.definition(&d, at(src, "'qty'", 2));
+        assert_eq!(item_def.len(), 1, "{item_def:?}");
+        assert_eq!(
+            item_def[0].path,
+            "/project/Modules/WorkOrder/app/Models/OrderItem.php"
+        );
+        assert_eq!(item_def[0].range.start.line, 4);
+
+        let legacy_def = plugin.definition(&d, at(src, "'order_no'", 2));
+        assert_eq!(legacy_def.len(), 1, "{legacy_def:?}");
+        assert_eq!(legacy_def[0].path, "/project/app/Model/LegacyOrder.php");
+        assert_eq!(legacy_def[0].range.start.line, 4);
     }
 }

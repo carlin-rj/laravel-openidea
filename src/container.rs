@@ -450,9 +450,103 @@ fn property_span(text: &str, name: &str) -> Option<(usize, usize)> {
     None
 }
 
-pub(crate) fn file_for_fqn(project: &Project, fqn: &str) -> Option<(String, String)> {
+fn project_file_of(
+    project: &Project,
+    project_map: &[(String, String)],
+    fqn: &str,
+) -> Option<(String, String)> {
     let clean = fqn.trim_start_matches('\\');
-    casts::file_of(project, &project_psr4(project), clean)
+    if let Some(found) = casts::file_of(project, project_map, clean) {
+        return Some(found);
+    }
+    // nwidart/laravel-modules v11 places module classes under Modules/<Mod>/app/...
+    if let Some(rest) = clean.strip_prefix("Modules\\")
+        && let Some((module, tail)) = rest.split_once('\\')
+        && !tail.starts_with("app\\")
+    {
+        let rel = format!("Modules/{module}/app/{}.php", tail.replace('\\', "/"));
+        if let Ok(src) = project.read_file(&rel) {
+            return Some((rel, src));
+        }
+    }
+    None
+}
+
+pub(crate) fn file_for_fqn(project: &Project, fqn: &str) -> Option<(String, String)> {
+    project_file_of(project, &project_psr4(project), fqn)
+}
+
+/// Resolve validated rule keys (with source locations) when `class_name` in `caller_text`
+/// is a `FormRequest` subclass.
+pub(crate) fn form_request_fields(
+    project: &Project,
+    root: &str,
+    caller_text: &str,
+    class_name: &str,
+) -> Option<Vec<crate::index::Entry>> {
+    let fqn = resolve_class_fqn(caller_text, class_name)?;
+    let project_map = project_psr4(project);
+    let (rel_path, src) = project_file_of(project, &project_map, &fqn)?;
+
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    let mut is_form_request = false;
+    queue.push_back((fqn.clone(), src.clone()));
+    while let Some((cur_fqn, cur_src)) = queue.pop_front() {
+        let clean = cur_fqn.trim_start_matches('\\').to_owned();
+        if visited.len() >= 4 || !visited.insert(clean.clone()) {
+            continue;
+        }
+        let parsed = parse_type(&cur_src);
+        let (ns, imports) = indexer::imports(&cur_src);
+        let ns = if ns.is_empty() {
+            clean
+                .rsplit_once('\\')
+                .map(|(n, _)| n.to_owned())
+                .unwrap_or_default()
+        } else {
+            ns
+        };
+        for parent in parsed.parents {
+            let parent_fqn = indexer::resolve(&parent, &ns, &imports);
+            let short = parent_fqn.rsplit('\\').next().unwrap_or(&parent_fqn);
+            if short == "FormRequest" {
+                is_form_request = true;
+                break;
+            }
+            if let Some((_, p_src)) = project_file_of(project, &project_map, &parent_fqn) {
+                queue.push_back((parent_fqn, p_src));
+            }
+        }
+        if is_form_request {
+            break;
+        }
+    }
+    if !is_form_request {
+        return None;
+    }
+
+    let (_, _, _, b_start, b_end) = method_bodies(&src)
+        .into_iter()
+        .find(|(name, _, _, _, _)| name.eq_ignore_ascii_case("rules"))?;
+    let abs_path = project::join(root, &rel_path);
+    let lines = Lines::new(&src);
+    let tokens = tokenize(&src, b_start, b_end);
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for key in crate::php::array_keys(&tokens) {
+        let field = key.path.split('.').next().unwrap_or(&key.path);
+        if field.is_empty() || field == "*" || !seen.insert(field.to_owned()) {
+            continue;
+        }
+        out.push(crate::index::Entry::new(
+            field.to_owned(),
+            Some("validated · FormRequest".to_owned()),
+            &abs_path,
+            lines.range(&src, key.start, key.end),
+        ));
+    }
+    Some(out)
 }
 
 fn method_bodies(text: &str) -> Vec<(String, usize, usize, usize, usize)> {
@@ -1018,7 +1112,7 @@ pub(crate) fn resolve_project_model(
 ) -> Option<(String, String, String)> {
     let fqn = resolve_class_fqn(caller_text, class_name)?;
     let project_map = project_psr4(project);
-    let (rel_path, src) = casts::file_of(project, &project_map, &fqn)?;
+    let (rel_path, src) = project_file_of(project, &project_map, &fqn)?;
     is_eloquent_class(project, &fqn, &src).then_some((fqn, rel_path, src))
 }
 

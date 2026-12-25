@@ -89,6 +89,8 @@ fn parent_of(class: &Class) -> Option<&str> {
 
 fn models_in(project: &Project, root: &str) -> Vec<(String, String, Class)> {
     let mut paths = find(project, root, "app/Models/**/*.php", 5000);
+    paths.extend(find(project, root, "app/Model/**/*.php", 5000));
+    paths.extend(find(project, root, "app/Entities/**/*.php", 5000));
     paths.extend(find(project, root, "app/**/Models/**/*.php", 5000));
     paths.extend(crate::modules::find_in_enabled(
         project,
@@ -99,7 +101,19 @@ fn models_in(project: &Project, root: &str) -> Vec<(String, String, Class)> {
     paths.extend(crate::modules::find_in_enabled(
         project,
         root,
+        "app/Models/**/*.php",
+        5000,
+    ));
+    paths.extend(crate::modules::find_in_enabled(
+        project,
+        root,
         "Entities/**/*.php",
+        5000,
+    ));
+    paths.extend(crate::modules::find_in_enabled(
+        project,
+        root,
+        "app/Entities/**/*.php",
         5000,
     ));
     paths.sort();
