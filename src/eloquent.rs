@@ -509,7 +509,9 @@ fn statement_origin(text: &str, tokens: &[Token], from: usize, end: usize) -> Op
         });
     }
     if ident(tokens, from) == Some("match")
-        && tokens.get(from + 1).is_some_and(|t| t.kind == Kind::Open('('))
+        && tokens
+            .get(from + 1)
+            .is_some_and(|t| t.kind == Kind::Open('('))
         && let Some(cond_close) = matching_close(tokens, from + 1, end)
         && tokens
             .get(cond_close + 1)
@@ -525,10 +527,8 @@ fn statement_origin(text: &str, tokens: &[Token], from: usize, end: usize) -> Op
                 Kind::Close(_) => {
                     if depth == 1 && tok.kind == Kind::Close('}') {
                         if let Some(s) = arm_start.take() {
-                            merged = merge_branch_origins(
-                                merged,
-                                statement_origin(text, tokens, s, k),
-                            );
+                            merged =
+                                merge_branch_origins(merged, statement_origin(text, tokens, s, k));
                         }
                         break;
                     }
@@ -539,8 +539,7 @@ fn statement_origin(text: &str, tokens: &[Token], from: usize, end: usize) -> Op
                 }
                 Kind::Comma if depth == 1 => {
                     if let Some(s) = arm_start.take() {
-                        merged =
-                            merge_branch_origins(merged, statement_origin(text, tokens, s, k));
+                        merged = merge_branch_origins(merged, statement_origin(text, tokens, s, k));
                     }
                 }
                 _ => {}
@@ -549,7 +548,9 @@ fn statement_origin(text: &str, tokens: &[Token], from: usize, end: usize) -> Op
         return merged;
     }
     if let Some(func) = ident(tokens, from)
-        && tokens.get(from + 1).is_some_and(|t| t.kind == Kind::Open('('))
+        && tokens
+            .get(from + 1)
+            .is_some_and(|t| t.kind == Kind::Open('('))
         && let Some(close) = matching_close(tokens, from + 1, end)
         && close + 1 == end
     {
@@ -585,8 +586,13 @@ fn statement_origin(text: &str, tokens: &[Token], from: usize, end: usize) -> Op
     if let Kind::Ident(class) = &first.kind
         && tokens.get(from + 1).map(|t| &t.kind) == Some(&Kind::DoubleColon)
         && ident(tokens, from + 2).is_some_and(|m| m.eq_ignore_ascii_case("make"))
-        && tokens.get(from + 3).is_some_and(|t| t.kind == Kind::Open('('))
-        && class.rsplit('\\').next().is_some_and(|s| s.eq_ignore_ascii_case("app"))
+        && tokens
+            .get(from + 3)
+            .is_some_and(|t| t.kind == Kind::Open('('))
+        && class
+            .rsplit('\\')
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("app"))
         && let Some(Kind::Ident(cls)) = tokens.get(from + 4).map(|t| &t.kind)
         && tokens
             .get(from + 5)
@@ -599,11 +605,19 @@ fn statement_origin(text: &str, tokens: &[Token], from: usize, end: usize) -> Op
         });
     }
     if ident(tokens, from).is_some_and(|f| f.eq_ignore_ascii_case("app"))
-        && tokens.get(from + 1).is_some_and(|t| t.kind == Kind::Open('('))
-        && tokens.get(from + 2).is_some_and(|t| t.kind == Kind::Close(')'))
-        && tokens.get(from + 3).is_some_and(|t| t.kind == Kind::ObjectOp)
+        && tokens
+            .get(from + 1)
+            .is_some_and(|t| t.kind == Kind::Open('('))
+        && tokens
+            .get(from + 2)
+            .is_some_and(|t| t.kind == Kind::Close(')'))
+        && tokens
+            .get(from + 3)
+            .is_some_and(|t| t.kind == Kind::ObjectOp)
         && ident(tokens, from + 4).is_some_and(|m| m.eq_ignore_ascii_case("make"))
-        && tokens.get(from + 5).is_some_and(|t| t.kind == Kind::Open('('))
+        && tokens
+            .get(from + 5)
+            .is_some_and(|t| t.kind == Kind::Open('('))
         && let Some(Kind::Ident(cls)) = tokens.get(from + 6).map(|t| &t.kind)
         && tokens
             .get(from + 7)
@@ -1085,7 +1099,12 @@ fn parse_table_and_alias(raw: &str) -> (String, Option<String>) {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
     if let Some(pos) = lower.find(" as ") {
-        let table = trimmed[..pos].trim().rsplit('.').next().unwrap_or(trimmed).to_owned();
+        let table = trimmed[..pos]
+            .trim()
+            .rsplit('.')
+            .next()
+            .unwrap_or(trimmed)
+            .to_owned();
         let alias = trimmed[pos + 4..].trim().to_owned();
         if !table.is_empty() && !alias.is_empty() {
             return (table, Some(alias));
@@ -1115,8 +1134,11 @@ fn db_table_from_tokens(
         let is_table_call = name.eq_ignore_ascii_case("table")
             && i >= 2
             && ((tokens[i - 1].kind == Kind::DoubleColon
-                && ident(tokens, i - 2)
-                    .is_some_and(|c| c.rsplit('\\').next().is_some_and(|s| s.eq_ignore_ascii_case("db"))))
+                && ident(tokens, i - 2).is_some_and(|c| {
+                    c.rsplit('\\')
+                        .next()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("db"))
+                }))
                 || tokens[i - 1].kind == Kind::ObjectOp);
         let is_join = matches!(
             name.to_ascii_lowercase().as_str(),
@@ -1294,7 +1316,11 @@ pub fn model_accessors(text: &str) -> Vec<(String, String, usize)> {
             && let Some(ret) = ident(&tokens, close + 2)
             && ret.rsplit('\\').next() == Some("Attribute")
         {
-            out.push((to_snake(name), "accessor · Attribute".to_owned(), name_tok.start));
+            out.push((
+                to_snake(name),
+                "accessor · Attribute".to_owned(),
+                name_tok.start,
+            ));
         }
     }
     out
@@ -2285,7 +2311,10 @@ class WorkOrder extends Model
         assert_eq!(
             accs,
             [
-                ("status_text".into(), "accessor · getStatusTextAttribute()".into()),
+                (
+                    "status_text".into(),
+                    "accessor · getStatusTextAttribute()".into()
+                ),
                 ("full_title".into(), "accessor · Attribute".into()),
             ]
         );

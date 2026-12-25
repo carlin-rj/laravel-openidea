@@ -1026,11 +1026,11 @@ pub(crate) fn find_member_in_fqn(
                 eloquent::model_accessors(&src)
                     .into_iter()
                     .find(|(n, _, _)| n == member)
-                    .and_then(|(_, _, off)| {
+                    .map(|(_, _, off)| {
                         let end = src[off..]
                             .find(|c: char| !(c.is_alphanumeric() || c == '_'))
                             .map_or(src.len(), |i| off + i);
-                        Some((off, end))
+                        (off, end)
                     })
             });
         if let Some((m_start, m_end)) = span {
@@ -1448,6 +1448,7 @@ fn assigned_container_class(tokens: &[Token], var_name: &str) -> Option<String> 
     found
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_property_type(
     project: &Project,
     fqn: &str,
@@ -1782,8 +1783,7 @@ fn method_return_type_in_source(text: &str, method_name: &str) -> Option<(String
                             }
                             b += 1;
                         }
-                        if let Some(doc_ret) =
-                            docblock_tag_value(text, tokens[i].start, "@return ")
+                        if let Some(doc_ret) = docblock_tag_value(text, tokens[i].start, "@return ")
                             && let Some((cls, many)) = pick_class_type(&doc_ret)
                             && (many || ret_start.is_none())
                         {
@@ -1797,8 +1797,7 @@ fn method_return_type_in_source(text: &str, method_name: &str) -> Option<(String
                                 return Some(found);
                             }
                         }
-                        if let Some(doc_ret) =
-                            docblock_tag_value(text, tokens[i].start, "@return ")
+                        if let Some(doc_ret) = docblock_tag_value(text, tokens[i].start, "@return ")
                             && let Some(found) = pick_class_type(&doc_ret)
                         {
                             return Some(found);

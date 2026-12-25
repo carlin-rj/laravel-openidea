@@ -1405,8 +1405,9 @@ impl Laravel {
                     m
                 } else if !steps.is_empty() {
                     match eloquent::origin(text, cursor, var)? {
-                        eloquent::Origin::Class { name, .. }
-                        | eloquent::Origin::Query { name } => name,
+                        eloquent::Origin::Class { name, .. } | eloquent::Origin::Query { name } => {
+                            name
+                        }
                         eloquent::Origin::Chain { .. } => return None,
                     }
                 } else {
@@ -8356,14 +8357,25 @@ function show(int $id) {
         );
         let src = "<?php\nuse App\\Models\\Invoice;\nInvoice::query()->where('invoice_number', 'A-1')->where('invoce_number', 'bad')->get();\n";
         let mut plugin = Laravel::default();
-        let found = plugin.findings(&host.invocation().project().unwrap(), "/project", "/project/app/X.php", src);
+        let found = plugin.findings(
+            &host.invocation().project().unwrap(),
+            "/project",
+            "/project/app/X.php",
+            src,
+        );
         let col_findings: Vec<_> = found
             .iter()
             .filter(|f| f.code == "laravel.unknown-column")
             .collect();
         assert_eq!(col_findings.len(), 1, "{col_findings:?}");
-        assert!(col_findings[0].message.contains("invoce_number"), "{col_findings:?}");
-        assert!(col_findings[0].message.contains("invoice_number"), "{col_findings:?}");
+        assert!(
+            col_findings[0].message.contains("invoce_number"),
+            "{col_findings:?}"
+        );
+        assert!(
+            col_findings[0].message.contains("invoice_number"),
+            "{col_findings:?}"
+        );
     }
 
     #[test]

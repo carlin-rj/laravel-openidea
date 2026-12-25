@@ -495,6 +495,7 @@ pub fn scan_macros(project: &Project, root: &str) -> Vec<MacroStub> {
     out
 }
 
+#[cfg(test)]
 pub fn stub(user_model: &str) -> String {
     stub_for(user_model, &[])
 }

@@ -601,7 +601,8 @@ const ENUM_VALUE_METHODS: [&str; 9] = [
 fn model_ctx(arg: &StringArg, name: &str) -> Option<(Ctx, usize, bool)> {
     let model = model_head(arg.head.as_deref())?;
     let is_table = model.starts_with("@table:");
-    if !is_table && ENUM_VALUE_METHODS.contains(&name) && (1..=2).contains(&arg.arg) && !arg.is_key {
+    if !is_table && ENUM_VALUE_METHODS.contains(&name) && (1..=2).contains(&arg.arg) && !arg.is_key
+    {
         return Some((Ctx::EnumValues(model), arg.arg, name.ends_with("in")));
     }
     if !is_table && RELATION_METHODS.contains(&name) {
