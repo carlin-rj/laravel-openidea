@@ -61,7 +61,7 @@ impl Laravel {
             })
             .collect();
         let psr4 = crate::casts::psr4(&project.read_file("composer.json").unwrap_or_default());
-        let models = self
+        let models: Vec<ModelFacts> = self
             .cache
             .get(RefKind::Model, project, root)
             .iter()
@@ -90,6 +90,40 @@ impl Laravel {
                     .entry(t.to_owned())
                     .or_default()
                     .insert(c.to_owned());
+            }
+        }
+        for model in &models {
+            let (ns, _) = crate::indexer::imports(&model.source);
+            let fqn = if ns.is_empty() {
+                model.name.clone()
+            } else {
+                format!("{ns}\\{}", model.name)
+            };
+            let rel_names: std::collections::BTreeSet<String> = model
+                .relations
+                .iter()
+                .map(|r| r.to_ascii_lowercase())
+                .collect();
+            let cols = columns.entry(model.table.clone()).or_default();
+            for entry in crate::container::ide_helper_model_columns(
+                project,
+                root,
+                &fqn,
+                &model.name,
+                &rel_names,
+            ) {
+                cols.insert(entry.key);
+            }
+            for (name, _, _) in crate::eloquent::phpdoc_properties(&model.source) {
+                if !rel_names.contains(&name.to_ascii_lowercase()) {
+                    cols.insert(name);
+                }
+            }
+            for (name, _) in crate::eloquent::fillable_fields(&model.source) {
+                cols.insert(name);
+            }
+            for (name, _, _) in crate::eloquent::cast_fields(&model.source) {
+                cols.insert(name);
             }
         }
         let mut sources: BTreeMap<String, String> = BTreeMap::new();
