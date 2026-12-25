@@ -1224,6 +1224,198 @@ pub fn db_table_context(
     direct
 }
 
+fn to_snake(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if c.is_uppercase() {
+            if i > 0 {
+                out.push('_');
+            }
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Extract legacy (`getXxxAttribute`) and modern (`(): Attribute`) Eloquent accessors.
+/// Returns `(snake_attr_name, detail, method_name_byte_offset)`.
+pub fn model_accessors(text: &str) -> Vec<(String, String, usize)> {
+    if !text.contains("Attribute") {
+        return Vec::new();
+    }
+    let tokens = tokenize(text, 0, text.len());
+    let mut out = Vec::new();
+    for i in 0..tokens.len() {
+        if !ident(&tokens, i).is_some_and(|w| w.eq_ignore_ascii_case("function")) {
+            continue;
+        }
+        let Some(name_tok) = tokens.get(i + 1) else {
+            continue;
+        };
+        let Kind::Ident(name) = &name_tok.kind else {
+            continue;
+        };
+        if let Some(mid) = name
+            .strip_prefix("get")
+            .and_then(|r| r.strip_suffix("Attribute"))
+            && mid.chars().next().is_some_and(char::is_uppercase)
+        {
+            out.push((
+                to_snake(mid),
+                format!("accessor · {name}()"),
+                name_tok.start,
+            ));
+            continue;
+        }
+        if tokens.get(i + 2).map(|t| &t.kind) != Some(&Kind::Open('(')) {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut close = None;
+        for (k, tok) in tokens.iter().enumerate().skip(i + 2) {
+            match tok.kind {
+                Kind::Open('(') => depth += 1,
+                Kind::Close(')') => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close = Some(k);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else {
+            continue;
+        };
+        if tokens.get(close + 1).map(|t| &t.kind) == Some(&Kind::Colon)
+            && let Some(ret) = ident(&tokens, close + 2)
+            && ret.rsplit('\\').next() == Some("Attribute")
+        {
+            out.push((to_snake(name), "accessor · Attribute".to_owned(), name_tok.start));
+        }
+    }
+    out
+}
+
+fn agg_entry(method: &str, raw_rel: &str, col: Option<&str>) -> Option<(String, String)> {
+    let trimmed = raw_rel.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let (rel_part, alias) = if let Some(pos) = lower.find(" as ") {
+        (
+            trimmed[..pos].trim(),
+            Some(trimmed[pos + 4..].trim().to_owned()),
+        )
+    } else {
+        (trimmed, None)
+    };
+    let rel_name = rel_part.split(':').next().unwrap_or(rel_part).trim();
+    if rel_name.is_empty() {
+        return None;
+    }
+    let rel_snake = to_snake(rel_name);
+    let attr = match alias {
+        Some(a) => a,
+        None => match method {
+            "withcount" => format!("{rel_snake}_count"),
+            "withexists" => format!("{rel_snake}_exists"),
+            "withsum" => format!("{rel_snake}_sum_{}", col.unwrap_or("value")),
+            "withavg" => format!("{rel_snake}_avg_{}", col.unwrap_or("value")),
+            "withmax" => format!("{rel_snake}_max_{}", col.unwrap_or("value")),
+            "withmin" => format!("{rel_snake}_min_{}", col.unwrap_or("value")),
+            _ => return None,
+        },
+    };
+    (!attr.is_empty()).then_some((attr, rel_name.to_owned()))
+}
+
+/// Extract virtual aggregate attribute names (`details_count`, `items_sum_amount`, etc.)
+/// declared via `withCount`, `withSum`, `withAvg`, `withMax`, `withMin`, `withExists`
+/// on the query that assigned `$var`.
+pub fn query_aggregates(text: &str, cursor: usize, var: &str) -> Vec<(String, String)> {
+    let cursor = cursor.min(text.len());
+    let scope = scope_start(text, cursor);
+    let tokens = tokenize(text, scope, cursor);
+    let mut out = Vec::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        if !matches!(&tok.kind, Kind::Var(v) if v == var)
+            || tokens.get(i + 1).map(|t| &t.kind) != Some(&Kind::Assign)
+        {
+            continue;
+        }
+        let mut end = tokens.len();
+        let mut depth = 0i32;
+        for (k, t) in tokens.iter().enumerate().skip(i + 2) {
+            match t.kind {
+                Kind::Open(_) => depth += 1,
+                Kind::Close(_) => depth -= 1,
+                Kind::Semicolon if depth == 0 => {
+                    end = k;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let mut k = i + 2;
+        while k < end {
+            let Some(name) = ident(&tokens, k) else {
+                k += 1;
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if !matches!(
+                lower.as_str(),
+                "withcount" | "withexists" | "withsum" | "withavg" | "withmax" | "withmin"
+            ) || tokens.get(k + 1).map(|t| &t.kind) != Some(&Kind::Open('('))
+            {
+                k += 1;
+                continue;
+            }
+            let Some(close) = matching_close(&tokens, k + 1, end) else {
+                break;
+            };
+            let mut arg_idx = 0usize;
+            let mut d = 0i32;
+            let mut first_str: Option<String> = None;
+            let mut rels: Vec<String> = Vec::new();
+            let mut col: Option<String> = None;
+            for t in &tokens[k + 2..close] {
+                match &t.kind {
+                    Kind::Open(_) => d += 1,
+                    Kind::Close(_) => d -= 1,
+                    Kind::Comma if d == 0 => arg_idx += 1,
+                    Kind::Str { value, .. } => {
+                        if d == 0 && arg_idx == 0 && first_str.is_none() {
+                            first_str = Some(value.clone());
+                        } else if d == 1 && arg_idx == 0 {
+                            // Skip closure keys followed by `=>` or keep them as relation names.
+                            rels.push(value.clone());
+                        } else if d == 0 && arg_idx == 1 && col.is_none() {
+                            col = Some(value.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(s) = first_str {
+                if let Some(pair) = agg_entry(&lower, &s, col.as_deref()) {
+                    out.push(pair);
+                }
+            } else {
+                for r in rels {
+                    if let Some(pair) = agg_entry(&lower, &r, col.as_deref()) {
+                        out.push(pair);
+                    }
+                }
+            }
+            k = close + 1;
+        }
+    }
+    out
+}
+
 /// Extract `@property`, `@property-read`, and `@property-write` declarations from PHPDoc.
 /// Returns `(name_without_dollar, type_str, byte_offset_of_name)`.
 pub fn phpdoc_properties(text: &str) -> Vec<(String, String, usize)> {
@@ -2071,5 +2263,53 @@ function handle($kind, $w) {
         assert_eq!(origin(&text, cursor, "d"), cls("WorkOrderService"));
         assert_eq!(origin(&text, cursor, "e"), cls("WorkOrderService"));
         assert_eq!(origin(&text, cursor, "f"), cls("WorkOrderService"));
+    }
+
+    #[test]
+    fn extracts_accessors_and_query_aggregates() {
+        let model = r#"<?php
+class WorkOrder extends Model
+{
+    public function getStatusTextAttribute(): string { return ''; }
+
+    protected function fullTitle(): Attribute
+    {
+        return Attribute::make(get: fn () => '');
+    }
+}
+"#;
+        let accs: Vec<(String, String)> = model_accessors(model)
+            .into_iter()
+            .map(|(n, d, _)| (n, d))
+            .collect();
+        assert_eq!(
+            accs,
+            [
+                ("status_text".into(), "accessor · getStatusTextAttribute()".into()),
+                ("full_title".into(), "accessor · Attribute".into()),
+            ]
+        );
+
+        let code = r#"<?php
+function show() {
+    $workOrder = WorkOrder::query()
+        ->withCount(['details', 'discounts as active_discounts_count'])
+        ->withSum('items', 'amount')
+        ->withExists('owner')
+        ->first();
+    |
+}
+"#;
+        let cursor = code.rfind('|').unwrap();
+        let code = format!("{}{}", &code[..cursor], &code[cursor + 1..]);
+        assert_eq!(
+            query_aggregates(&code, cursor, "workOrder"),
+            [
+                ("details_count".into(), "details".into()),
+                ("active_discounts_count".into(), "discounts".into()),
+                ("items_sum_amount".into(), "items".into()),
+                ("owner_exists".into(), "owner".into()),
+            ]
+        );
     }
 }
