@@ -207,7 +207,7 @@ pub fn models(project: &Project, root: &str) -> Vec<Entry> {
     models_from(&models_in(project, root))
 }
 
-pub fn relation_of(body: &str) -> Option<(String, Option<String>)> {
+pub fn relation_of_raw(body: &str) -> Option<(String, Option<String>)> {
     let tokens = tokenize(body, 0, body.len());
     for (i, t) in tokens.iter().enumerate() {
         let Kind::Ident(name) = &t.kind else { continue };
@@ -216,21 +216,30 @@ pub fn relation_of(body: &str) -> Option<(String, Option<String>)> {
         {
             continue;
         }
+        let arg_idx = if matches!(tokens.get(i + 2).map(|t| &t.kind), Some(Kind::Ident(_)))
+            && tokens.get(i + 3).map(|t| &t.kind) == Some(&Kind::Colon)
+        {
+            i + 4
+        } else {
+            i + 2
+        };
         let target = match (
-            tokens.get(i + 2).map(|t| &t.kind),
-            tokens.get(i + 3).map(|t| &t.kind),
+            tokens.get(arg_idx).map(|t| &t.kind),
+            tokens.get(arg_idx + 1).map(|t| &t.kind),
         ) {
-            (Some(Kind::Ident(c)), Some(Kind::DoubleColon)) => {
-                Some(c.rsplit('\\').next().unwrap_or(c).to_owned())
-            }
-            (Some(Kind::Str { value, .. }), _) => {
-                Some(value.rsplit('\\').next().unwrap_or(value).to_owned())
-            }
+            (Some(Kind::Ident(c)), Some(Kind::DoubleColon)) => Some(c.clone()),
+            (Some(Kind::Str { value, .. }), _) => Some(value.clone()),
             _ => None,
         };
         return Some((name.clone(), target));
     }
     None
+}
+
+pub fn relation_of(body: &str) -> Option<(String, Option<String>)> {
+    let (kind, target) = relation_of_raw(body)?;
+    let short = target.map(|raw| raw.rsplit('\\').next().unwrap_or(&raw).to_owned());
+    Some((kind, short))
 }
 
 fn relations_from(models: &[(String, String, Class)]) -> Vec<Entry> {
@@ -245,6 +254,13 @@ fn relations_from(models: &[(String, String, Class)]) -> Vec<Entry> {
             let Some((kind, target)) = relation_of(&text[m.body.0..m.body.1]) else {
                 continue;
             };
+            let target = target.map(|t| {
+                if t == "self" || t == "static" {
+                    class.name.clone()
+                } else {
+                    t
+                }
+            });
             let detail = match target {
                 Some(t) => format!("{kind}({t})"),
                 None => kind,

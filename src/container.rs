@@ -442,6 +442,367 @@ fn property_span(text: &str, name: &str) -> Option<(usize, usize)> {
     None
 }
 
+pub(crate) fn file_for_fqn(project: &Project, fqn: &str) -> Option<(String, String)> {
+    let clean = fqn.trim_start_matches('\\');
+    casts::file_of(project, &project_psr4(project), clean)
+}
+
+fn method_bodies(text: &str) -> Vec<(String, usize, usize, usize, usize)> {
+    let tokens = tokenize(text, 0, text.len());
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at < tokens.len() {
+        let is_type_kw = ident(&tokens, at)
+            .is_some_and(|s| s.eq_ignore_ascii_case("class") || s.eq_ignore_ascii_case("trait"));
+        let prev = at.checked_sub(1).map(|k| &tokens[k].kind);
+        let is_class_const = matches!(prev, Some(Kind::DoubleColon));
+        let is_anon = matches!(prev, Some(Kind::Ident(w)) if w.eq_ignore_ascii_case("new"));
+        if !is_type_kw || is_class_const || is_anon {
+            at += 1;
+            continue;
+        }
+        let Some(name) = ident(&tokens, at + 1) else {
+            at += 1;
+            continue;
+        };
+        if name.eq_ignore_ascii_case("extends") || name.eq_ignore_ascii_case("implements") {
+            at += 1;
+            continue;
+        }
+        let Some(open) = (at + 2..tokens.len()).find(|&k| tokens[k].kind == Kind::Open('{')) else {
+            break;
+        };
+        let body_end = matching_close(&tokens, open);
+        let mut depth = 0usize;
+        let mut j = open;
+        while j < body_end {
+            match &tokens[j].kind {
+                Kind::Open(_) => depth += 1,
+                Kind::Close(_) => depth = depth.saturating_sub(1),
+                Kind::Ident(f) if depth == 1 && f.eq_ignore_ascii_case("function") => {
+                    let mut k = j;
+                    let mut public = true;
+                    while k > open {
+                        k -= 1;
+                        match ident(&tokens, k) {
+                            Some(w)
+                                if w.eq_ignore_ascii_case("private")
+                                    || w.eq_ignore_ascii_case("protected") =>
+                            {
+                                public = false;
+                            }
+                            Some(w)
+                                if w.eq_ignore_ascii_case("public")
+                                    || w.eq_ignore_ascii_case("static")
+                                    || w.eq_ignore_ascii_case("final")
+                                    || w.eq_ignore_ascii_case("abstract") => {}
+                            _ => break,
+                        }
+                    }
+                    let mut name_idx = j + 1;
+                    if let Some(tok) = tokens.get(name_idx)
+                        && tok.kind == Kind::Other
+                        && text.get(tok.start..tok.end) == Some("&")
+                    {
+                        name_idx += 1;
+                    }
+                    if let Some(mname) = ident(&tokens, name_idx) {
+                        let mut b = name_idx + 1;
+                        while b < body_end
+                            && !matches!(tokens[b].kind, Kind::Open('{') | Kind::Semicolon)
+                        {
+                            if tokens[b].kind == Kind::Open('(') {
+                                b = matching_close(&tokens, b);
+                            }
+                            b += 1;
+                        }
+                        if tokens.get(b).is_some_and(|t| t.kind == Kind::Open('{')) {
+                            let close = matching_close(&tokens, b);
+                            if public {
+                                let b_start = tokens[b].end;
+                                let b_end = tokens.get(close).map_or(text.len(), |t| t.start);
+                                if b_end > b_start {
+                                    out.push((
+                                        mname.to_owned(),
+                                        tokens[name_idx].start,
+                                        tokens[name_idx].end,
+                                        b_start,
+                                        b_end,
+                                    ));
+                                }
+                            }
+                            j = close + 1;
+                            continue;
+                        }
+                        j = b + 1;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        at = body_end + 1;
+    }
+    out
+}
+
+pub(crate) fn relation_target_fqn(src: &str, owner_fqn: &str, method_name: &str) -> Option<String> {
+    let (ns, imports) = indexer::imports(src);
+    let clean = owner_fqn.trim_start_matches('\\');
+    let ns = if ns.is_empty() {
+        clean
+            .rsplit_once('\\')
+            .map(|(n, _)| n.to_owned())
+            .unwrap_or_default()
+    } else {
+        ns
+    };
+    for (name, _, _, b_start, b_end) in method_bodies(src) {
+        if !name.eq_ignore_ascii_case(method_name) {
+            continue;
+        }
+        let (_, target) = crate::index::relation_of_raw(&src[b_start..b_end])?;
+        let raw = target?;
+        return Some(if raw == "self" || raw == "static" {
+            clean.to_owned()
+        } else {
+            indexer::resolve(&raw, &ns, &imports)
+        });
+    }
+    None
+}
+
+pub(crate) fn collect_model_columns(
+    project: &Project,
+    root: &str,
+    fqn: &str,
+    relation_names: &BTreeSet<String>,
+    seed: Option<(&str, &str)>,
+) -> Vec<crate::index::Entry> {
+    let project_map = project_psr4(project);
+    let root_fqn = fqn.trim_start_matches('\\').to_owned();
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    queue.push_back(root_fqn.clone());
+
+    while let Some(cur_fqn) = queue.pop_front() {
+        let clean = cur_fqn.trim_start_matches('\\').to_owned();
+        if is_eloquent_base(&clean) {
+            continue;
+        }
+        if visited.len() >= MAX_TYPE_HOPS || !visited.insert(clean.clone()) {
+            continue;
+        }
+        let (abs_path, src) = match casts::file_of(project, &project_map, &clean) {
+            Some((rel_path, src)) => (project::join(root, &rel_path), src),
+            None if clean == root_fqn => match seed {
+                Some((seed_abs, seed_src)) => (seed_abs.to_owned(), seed_src.to_owned()),
+                None => continue,
+            },
+            None => continue,
+        };
+        let lines = Lines::new(&src);
+        let mut push = |name: String, detail: String, start: usize, end: usize| {
+            let lower = name.to_ascii_lowercase();
+            if name.is_empty() || !seen.insert(lower) {
+                return;
+            }
+            out.push(crate::index::Entry::new(
+                name,
+                Some(detail),
+                &abs_path,
+                lines.range(&src, start, end),
+            ));
+        };
+        for (name, ty, off) in eloquent::phpdoc_properties(&src) {
+            if relation_names.contains(&name.to_ascii_lowercase()) {
+                continue;
+            }
+            let len = name.len();
+            push(name, format!("{ty} · @property"), off, off + len);
+        }
+        for (name, off) in eloquent::fillable_fields(&src) {
+            let len = name.len();
+            push(name, "fillable".to_owned(), off, off + len);
+        }
+        for (name, expr, off) in eloquent::cast_fields(&src) {
+            let len = name.len();
+            push(name, format!("cast · {expr}"), off, off + len);
+        }
+        for (name, label, off) in eloquent::attribute_list_fields(&src) {
+            let len = name.len();
+            push(name, label.to_owned(), off, off + len);
+        }
+        if let Some(members) = objects::read(&src) {
+            for (name, ty) in members.properties {
+                if let Some((start, end)) = property_span(&src, &name) {
+                    let detail = if ty.is_empty() {
+                        "property".to_owned()
+                    } else {
+                        ty
+                    };
+                    push(name, detail, start, end);
+                }
+            }
+        }
+        let parsed = parse_type(&src);
+        let (ns, imports) = indexer::imports(&src);
+        let ns = if ns.is_empty() {
+            clean
+                .rsplit_once('\\')
+                .map(|(n, _)| n.to_owned())
+                .unwrap_or_default()
+        } else {
+            ns
+        };
+        for trait_name in parsed.traits {
+            queue.push_back(indexer::resolve(&trait_name, &ns, &imports));
+        }
+        for parent in parsed.parents {
+            queue.push_back(indexer::resolve(&parent, &ns, &imports));
+        }
+    }
+    out
+}
+
+/// Extract `@property` columns for a model from `_ide_helper_models.php` without
+/// building a full-file line index.
+pub(crate) fn ide_helper_model_columns(
+    project: &Project,
+    root: &str,
+    fqn: &str,
+    short: &str,
+    relation_names: &BTreeSet<String>,
+) -> Vec<crate::index::Entry> {
+    let Ok(text) = project.read_file("_ide_helper_models.php") else {
+        return Vec::new();
+    };
+    let props = eloquent::ide_helper_properties(&text, fqn, short);
+    let Some((_, _, first_off)) = props.first() else {
+        return Vec::new();
+    };
+    let abs_path = project::join(root, "_ide_helper_models.php");
+    let first_off = (*first_off).min(text.len());
+    let mut cur_byte = text[..first_off].rfind('\n').map_or(0, |i| i + 1);
+    let mut cur_line = text[..cur_byte].bytes().filter(|&b| b == b'\n').count() as u32;
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for (name, ty, off) in props {
+        if name.is_empty()
+            || relation_names.contains(&name.to_ascii_lowercase())
+            || !seen.insert(name.to_ascii_lowercase())
+        {
+            continue;
+        }
+        let start = off.min(text.len());
+        if start < cur_byte {
+            cur_byte = text[..start].rfind('\n').map_or(0, |i| i + 1);
+            cur_line = text[..cur_byte].bytes().filter(|&b| b == b'\n').count() as u32;
+        } else {
+            let newlines = text[cur_byte..start]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count() as u32;
+            if newlines > 0 {
+                cur_line += newlines;
+                cur_byte = text[..start].rfind('\n').map_or(0, |i| i + 1);
+            }
+        }
+        let col_start = text[cur_byte..start]
+            .chars()
+            .map(|c| c.len_utf16() as u32)
+            .sum();
+        let col_end = col_start + name.chars().map(|c| c.len_utf16() as u32).sum::<u32>();
+        let range = openidea_plugin::Range::new(
+            openidea_plugin::Position::new(cur_line, col_start),
+            openidea_plugin::Position::new(cur_line, col_end),
+        );
+        out.push(crate::index::Entry::new(
+            name,
+            Some(format!("{ty} · _ide_helper_models")),
+            &abs_path,
+            range,
+        ));
+    }
+    out
+}
+
+pub(crate) fn collect_model_relations(
+    project: &Project,
+    root: &str,
+    fqn: &str,
+) -> Vec<(String, String, Option<String>, Location)> {
+    let project_map = project_psr4(project);
+    let root_fqn = fqn.trim_start_matches('\\').to_owned();
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    queue.push_back(root_fqn.clone());
+
+    while let Some(cur_fqn) = queue.pop_front() {
+        let clean = cur_fqn.trim_start_matches('\\').to_owned();
+        if is_eloquent_base(&clean) {
+            continue;
+        }
+        if visited.len() >= MAX_TYPE_HOPS || !visited.insert(clean.clone()) {
+            continue;
+        }
+        let Some((rel_path, src)) = casts::file_of(project, &project_map, &clean) else {
+            continue;
+        };
+        let abs_path = project::join(root, &rel_path);
+        let lines = Lines::new(&src);
+        let (ns, imports) = indexer::imports(&src);
+        let ns = if ns.is_empty() {
+            clean
+                .rsplit_once('\\')
+                .map(|(n, _)| n.to_owned())
+                .unwrap_or_default()
+        } else {
+            ns
+        };
+        for (mname, m_start, m_end, b_start, b_end) in method_bodies(&src) {
+            let lower = mname.to_ascii_lowercase();
+            if seen.contains(&lower) {
+                continue;
+            }
+            let Some((kind, raw_target)) = crate::index::relation_of_raw(&src[b_start..b_end])
+            else {
+                continue;
+            };
+            seen.insert(lower);
+            let target = raw_target.map(|raw| {
+                if raw == "self" || raw == "static" {
+                    root_fqn.clone()
+                } else {
+                    indexer::resolve(&raw, &ns, &imports)
+                }
+            });
+            out.push((
+                mname,
+                kind,
+                target,
+                Location {
+                    path: abs_path.clone(),
+                    range: lines.range(&src, m_start, m_end),
+                },
+            ));
+        }
+        let parsed = parse_type(&src);
+        for trait_name in parsed.traits {
+            queue.push_back(indexer::resolve(&trait_name, &ns, &imports));
+        }
+        for parent in parsed.parents {
+            queue.push_back(indexer::resolve(&parent, &ns, &imports));
+        }
+    }
+    out
+}
+
 /// Find a method, public/promoted property, `@property` PHPDoc entry, or `$fillable`
 /// field declaration by walking `fqn` and its traits/parents.
 pub(crate) fn find_member_in_fqn(
@@ -488,6 +849,12 @@ pub(crate) fn find_member_in_fqn(
                     .into_iter()
                     .find(|(n, _)| n == member)
                     .map(|(n, off)| (off, off + n.len()))
+            })
+            .or_else(|| {
+                eloquent::cast_fields(&src)
+                    .into_iter()
+                    .find(|(n, _, _)| n == member)
+                    .map(|(n, _, off)| (off, off + n.len()))
             });
         if let Some((m_start, m_end)) = span {
             let lines = Lines::new(&src);
