@@ -364,6 +364,9 @@ const VERBS: [&str; 8] = [
 
 fn model_head(head: Option<&str>) -> Option<String> {
     let head = head?;
+    if head.starts_with("@table:") {
+        return Some(head.to_owned());
+    }
     head.trim_start_matches('\\')
         .chars()
         .next()
@@ -597,10 +600,11 @@ const ENUM_VALUE_METHODS: [&str; 9] = [
 
 fn model_ctx(arg: &StringArg, name: &str) -> Option<(Ctx, usize, bool)> {
     let model = model_head(arg.head.as_deref())?;
-    if ENUM_VALUE_METHODS.contains(&name) && (1..=2).contains(&arg.arg) && !arg.is_key {
+    let is_table = model.starts_with("@table:");
+    if !is_table && ENUM_VALUE_METHODS.contains(&name) && (1..=2).contains(&arg.arg) && !arg.is_key {
         return Some((Ctx::EnumValues(model), arg.arg, name.ends_with("in")));
     }
-    if RELATION_METHODS.contains(&name) {
+    if !is_table && RELATION_METHODS.contains(&name) {
         return Some((Ctx::Relations(model), 0, true));
     }
     if (arg.is_key || arg.in_array && !arg.after_arrow) && COLUMN_KEY_METHODS.contains(&name) {
@@ -890,6 +894,13 @@ fn column_segment(model: Option<String>, value: &str, at: usize) -> Option<Segme
     if value.contains('(') {
         return None;
     }
+    let (model, default_table) = match model {
+        Some(m) => match m.strip_prefix("@table:") {
+            Some(t) => (None, Some(t.to_owned())),
+            None => (Some(m), None),
+        },
+        None => (None, None),
+    };
     let lower = value.to_ascii_lowercase();
     let end = if let Some(as_pos) = lower.find(" as ") {
         if at > as_pos {
@@ -910,7 +921,9 @@ fn column_segment(model: Option<String>, value: &str, at: usize) -> Option<Segme
             if &col_part[dot + 1..] == "*" {
                 return None;
             }
-            let table = (!col_part[..dot].is_empty()).then(|| col_part[..dot].to_owned());
+            let table = (!col_part[..dot].is_empty())
+                .then(|| col_part[..dot].to_owned())
+                .or(default_table);
             return Some(Segment {
                 want: Want::Columns { model, table },
                 start: dot + 1,
@@ -929,7 +942,10 @@ fn column_segment(model: Option<String>, value: &str, at: usize) -> Option<Segme
         return None;
     }
     Some(Segment {
-        want: Want::Columns { model, table: None },
+        want: Want::Columns {
+            model,
+            table: default_table,
+        },
         start: 0,
         end,
     })
