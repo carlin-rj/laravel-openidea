@@ -265,7 +265,78 @@ pub fn user_model(auth_config: &str) -> String {
 
 pub fn stub(user_model: &str) -> String {
     format!(
-        "<?php\n\nnamespace OpenIdea\\Stubs {{\n    /**\n     * @method \\{user_model}|null user()\n     */\n    class AuthManager extends \\Illuminate\\Auth\\AuthManager\n    {{\n    }}\n}}\n\nnamespace {{\n    /**\n     * @return ($guard is null ? \\OpenIdea\\Stubs\\AuthManager|\\Illuminate\\Contracts\\Auth\\StatefulGuard : \\Illuminate\\Contracts\\Auth\\StatefulGuard)\n     */\n    function auth($guard = null)\n    {{\n    }}\n}}\n"
+        r#"<?php
+
+namespace OpenIdea\Stubs {{
+    /**
+     * @method \{user_model}|null user()
+     */
+    class AuthManager extends \Illuminate\Auth\AuthManager
+    {{
+    }}
+}}
+
+namespace Illuminate\Contracts\Filesystem {{
+    /**
+     * @mixin \Illuminate\Filesystem\FilesystemAdapter
+     * @method bool exists(string $path)
+     * @method bool missing(string $path)
+     * @method bool fileExists(string $path)
+     * @method bool fileMissing(string $path)
+     * @method bool directoryExists(string $path)
+     * @method bool directoryMissing(string $path)
+     * @method string path(string $path)
+     * @method string|null get(string $path)
+     * @method array|null json(string $path, int $flags = 0)
+     * @method resource|null readStream(string $path)
+     * @method bool put(string $path, \Psr\Http\Message\StreamInterface|\Illuminate\Http\File|\Illuminate\Http\UploadedFile|string|resource $contents, mixed $options = [])
+     * @method string|false putFile(\Illuminate\Http\File|\Illuminate\Http\UploadedFile|string $path, \Illuminate\Http\File|\Illuminate\Http\UploadedFile|string|array|null $file = null, mixed $options = [])
+     * @method string|false putFileAs(\Illuminate\Http\File|\Illuminate\Http\UploadedFile|string $path, \Illuminate\Http\File|\Illuminate\Http\UploadedFile|string|array|null $file, string|array|null $name = null, mixed $options = [])
+     * @method bool writeStream(string $path, resource $resource, array $options = [])
+     * @method string getVisibility(string $path)
+     * @method bool setVisibility(string $path, string $visibility)
+     * @method bool prepend(string $path, string $data, string $separator = PHP_EOL)
+     * @method bool append(string $path, string $data, string $separator = PHP_EOL)
+     * @method bool delete(string|array $paths)
+     * @method bool copy(string $from, string $to)
+     * @method bool move(string $from, string $to)
+     * @method int size(string $path)
+     * @method string|false checksum(string $path, array $options = [])
+     * @method string|false mimeType(string $path)
+     * @method int lastModified(string $path)
+     * @method array files(string|null $directory = null, bool $recursive = false)
+     * @method array allFiles(string|null $directory = null)
+     * @method array directories(string|null $directory = null, bool $recursive = false)
+     * @method array allDirectories(string|null $directory = null)
+     * @method bool makeDirectory(string $path)
+     * @method bool deleteDirectory(string $directory)
+     * @method \Symfony\Component\HttpFoundation\StreamedResponse response(string $path, string|null $name = null, array $headers = [], string|null $disposition = 'inline')
+     * @method \Symfony\Component\HttpFoundation\StreamedResponse serve(\Illuminate\Http\Request $request, string $path, string|null $name = null, array $headers = [])
+     * @method \Symfony\Component\HttpFoundation\StreamedResponse download(string $path, string|null $name = null, array $headers = [])
+     * @method string url(string $path)
+     * @method bool providesTemporaryUrls()
+     * @method string temporaryUrl(string $path, \DateTimeInterface $expiration, array $options = [])
+     * @method array temporaryUploadUrl(string $path, \DateTimeInterface $expiration, array $options = [])
+     * @method static void buildTemporaryUrlsUsing(\Closure $callback)
+     * @method $this assertExists(string|array $path, string|null $content = null)
+     * @method $this assertCount(string $path, int $count, bool $recursive = false)
+     * @method $this assertMissing(string|array $path)
+     * @method $this assertDirectoryEmpty(string $path)
+     */
+    interface Filesystem
+    {{
+    }}
+}}
+
+namespace {{
+    /**
+     * @return ($guard is null ? \OpenIdea\Stubs\AuthManager|\Illuminate\Contracts\Auth\StatefulGuard : \Illuminate\Contracts\Auth\StatefulGuard)
+     */
+    function auth($guard = null)
+    {{
+    }}
+}}
+"#
     )
 }
 
@@ -502,6 +573,9 @@ mod tests {
         let stub = stub("App\\Models\\Customer");
         assert!(stub.contains("@method \\App\\Models\\Customer|null user()"));
         assert!(stub.contains("function auth($guard = null)"));
+        assert!(stub.contains("namespace Illuminate\\Contracts\\Filesystem"));
+        assert!(stub.contains("@mixin \\Illuminate\\Filesystem\\FilesystemAdapter"));
+        assert!(stub.contains("@method string url(string $path)"));
         assert!(stub.starts_with("<?php\n"));
     }
 }

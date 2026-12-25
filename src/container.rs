@@ -264,7 +264,7 @@ fn closure_use_vars(tokens: &[Token], before_brace: usize) -> Vec<String> {
     Vec::new()
 }
 
-fn container_rhs_class(tokens: &[Token], rhs_start: usize) -> Option<String> {
+fn rhs_class(tokens: &[Token], rhs_start: usize, include_storage: bool) -> Option<String> {
     let mut j = rhs_start;
     while j < tokens.len() && tokens[j].kind != Kind::Semicolon {
         if tokens[j].kind == Kind::Open('(') {
@@ -274,12 +274,20 @@ fn container_rhs_class(tokens: &[Token], rhs_start: usize) -> Option<String> {
                     .get(close + 1)
                     .is_some_and(|t| t.kind == Kind::Semicolon)
             {
-                return container_call_class(tokens, j, close);
+                return container_call_class(tokens, j, close).or_else(|| {
+                    include_storage
+                        .then(|| storage_adapter_call(tokens, j))
+                        .flatten()
+                });
             }
         }
         j += 1;
     }
     None
+}
+
+fn container_rhs_class(tokens: &[Token], rhs_start: usize) -> Option<String> {
+    rhs_class(tokens, rhs_start, false)
 }
 
 fn resolve_with_imports(
@@ -1035,6 +1043,27 @@ fn arrow_before(text: &str, start: usize) -> Option<usize> {
         .map(str::len)
 }
 
+fn storage_adapter_call(tokens: &[Token], open: usize) -> Option<String> {
+    let name_idx = open.checked_sub(1)?;
+    let name = ident(tokens, name_idx)?;
+    if !(name.eq_ignore_ascii_case("disk")
+        || name.eq_ignore_ascii_case("drive")
+        || name.eq_ignore_ascii_case("cloud")
+        || name.eq_ignore_ascii_case("build"))
+    {
+        return None;
+    }
+    let op_idx = name_idx.checked_sub(1)?;
+    if tokens[op_idx].kind != Kind::DoubleColon {
+        return None;
+    }
+    let cls = ident(tokens, op_idx.checked_sub(1)?)?;
+    let short = cls.rsplit('\\').next().unwrap_or(cls);
+    short
+        .eq_ignore_ascii_case("storage")
+        .then(|| "\\Illuminate\\Filesystem\\FilesystemAdapter".to_owned())
+}
+
 fn receiver_class(text: &str, arrow_start: usize) -> Option<String> {
     let tokens = tokenize(text, 0, arrow_start);
     let last = tokens.len().checked_sub(1)?;
@@ -1042,6 +1071,7 @@ fn receiver_class(text: &str, arrow_start: usize) -> Option<String> {
         Kind::Close(')') => {
             let open = matching_open(&tokens, last)?;
             container_call_class(&tokens, open, last)
+                .or_else(|| storage_adapter_call(&tokens, open))
         }
         Kind::Var(name) => {
             if last > 0 && matches!(tokens[last - 1].kind, Kind::ObjectOp | Kind::DoubleColon) {
@@ -1244,7 +1274,7 @@ fn assigned_container_class(tokens: &[Token], var_name: &str) -> Option<String> 
             && tokens[i + 1].kind == Kind::Assign
             && !(i > 0 && matches!(tokens[i - 1].kind, Kind::ObjectOp | Kind::DoubleColon))
         {
-            found = container_rhs_class(tokens, i + 2);
+            found = rhs_class(tokens, i + 2, true);
         }
         i += 1;
     }
@@ -1852,5 +1882,49 @@ class OrderController
 
         let in_string = "<?php\n'app(OrderService::class)->'";
         assert!(members_at(&p, in_string, in_string.len() - 1).is_none());
+    }
+
+    #[test]
+    fn resolves_storage_disk_to_filesystem_adapter() {
+        let host = MockHost::install();
+        host.add_file(
+            "vendor/composer/autoload_psr4.php",
+            "<?php\n$vendorDir = dirname(__DIR__);\n$baseDir = dirname($vendorDir);\nreturn array(\n    'Illuminate\\\\Filesystem\\\\' => array($vendorDir . '/laravel/framework/src/Illuminate/Filesystem'),\n);\n",
+        );
+        host.add_file(
+            "vendor/laravel/framework/src/Illuminate/Filesystem/FilesystemAdapter.php",
+            "<?php\nnamespace Illuminate\\Filesystem;\nclass FilesystemAdapter\n{\n    public function url($path): string { return ''; }\n    public function temporaryUrl($path, $expiration, array $options = []): string { return ''; }\n}\n",
+        );
+        let p = project();
+
+        let direct = "<?php\nuse Illuminate\\Support\\Facades\\Storage;\nStorage::disk($disk)->url($filename);";
+        let loc = definition(&p, "/project", direct, direct.find("url").unwrap() + 1)
+            .expect("direct Storage::disk()->url()");
+        assert_eq!(
+            loc.path,
+            "/project/vendor/laravel/framework/src/Illuminate/Filesystem/FilesystemAdapter.php"
+        );
+        assert_eq!(loc.range.start.line, 4);
+
+        let local = "<?php\nuse Illuminate\\Support\\Facades\\Storage;\nfunction export($disk, $filename) {\n    $fs = Storage::disk($disk);\n    return $fs->url($filename);\n}";
+        let loc = definition(&p, "/project", local, local.find("url").unwrap() + 1)
+            .expect("local $fs = Storage::disk(); $fs->url()");
+        assert_eq!(
+            loc.path,
+            "/project/vendor/laravel/framework/src/Illuminate/Filesystem/FilesystemAdapter.php"
+        );
+        assert_eq!(loc.range.start.line, 4);
+
+        let complete = "<?php\nuse Illuminate\\Support\\Facades\\Storage;\nStorage::disk('oss')->";
+        let (m, _) = members_at(&p, complete, complete.len()).expect("Storage::disk() members");
+        let names: Vec<&str> = m.methods.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert!(names.contains(&"url"), "{names:?}");
+        assert!(names.contains(&"temporaryUrl"), "{names:?}");
+
+        let local_complete =
+            "<?php\nfunction export($disk) {\n    $fs = Storage::disk($disk);\n    $fs->";
+        let (m, _) = members_at(&p, local_complete, local_complete.len()).expect("$fs-> members");
+        let names: Vec<&str> = m.methods.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert!(names.contains(&"url"), "{names:?}");
     }
 }
