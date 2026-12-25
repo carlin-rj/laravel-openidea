@@ -124,6 +124,27 @@ impl Lines {
     pub fn range(&self, text: &str, start: usize, end: usize) -> Range {
         Range::new(self.position(text, start), self.position(text, end))
     }
+
+    pub fn line_range_bytes(
+        &self,
+        text_len: usize,
+        start_line: u32,
+        end_line: u32,
+    ) -> (usize, usize) {
+        let start = self
+            .starts
+            .get(start_line as usize)
+            .copied()
+            .unwrap_or(text_len)
+            .min(text_len);
+        let end = self
+            .starts
+            .get((end_line as usize).saturating_add(1))
+            .copied()
+            .unwrap_or(text_len)
+            .min(text_len);
+        (start, end.max(start))
+    }
 }
 
 #[cfg(test)]

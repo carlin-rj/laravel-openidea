@@ -121,6 +121,8 @@ pub(crate) fn scope_name(method: &resources::Method) -> Option<String> {
 type References = Vec<(Segment, StringArg)>;
 
 type HubTables = std::rc::Rc<Vec<(&'static str, sections::Table)>>;
+type CachedFindings = (usize, u64, u8, std::rc::Rc<Vec<checks::Finding>>);
+type TranslationIndex = (BTreeSet<String>, BTreeMap<String, BTreeSet<String>>);
 
 #[derive(Default)]
 pub struct Laravel {
@@ -140,10 +142,12 @@ pub struct Laravel {
     hub_synced: BTreeSet<String>,
     hub_tables: Option<(String, HubTables)>,
     facts_cache: BTreeMap<String, std::rc::Rc<checks::Parts>>,
+    findings_cache: BTreeMap<String, CachedFindings>,
     live: BTreeMap<String, u64>,
     blade_published: BTreeSet<String>,
     files: BTreeMap<String, projectfiles::Store>,
     stamps: BTreeMap<String, Option<(u64, Option<u64>)>>,
+    last_stat_check: BTreeMap<String, std::time::Instant>,
     statuses: BTreeMap<String, String>,
     modules: BTreeMap<String, Vec<modules::Module>>,
 }
@@ -151,7 +155,6 @@ pub struct Laravel {
 const EVENT_SLICE: std::time::Duration = std::time::Duration::from_millis(80);
 const WARM_SLICE: std::time::Duration = std::time::Duration::from_millis(150);
 const REFRESH_BUDGET: std::time::Duration = std::time::Duration::from_millis(350);
-const COLD_BUDGET: std::time::Duration = std::time::Duration::from_millis(80);
 const PROVIDER_SLICE: std::time::Duration = std::time::Duration::from_millis(15);
 pub(crate) const VIEW_SLICE: std::time::Duration = std::time::Duration::from_millis(350);
 
@@ -505,7 +508,7 @@ impl Laravel {
         let (project, root) = self.laravel_project_fast(path)?;
         if !self.cache.has_framework(&root) {
             let _task = host::begin_task("Indexing the Laravel project", false);
-            self.warm_up(&project, &root, COLD_BUDGET);
+            self.cache.load_framework(&project, &root);
         }
         Some((project, root))
     }
@@ -594,7 +597,20 @@ impl Laravel {
         std::time::Instant::now() < deadline
     }
 
+    fn unreported_changes_throttled(&mut self, project: &Project, root: &str) -> Vec<String> {
+        if self
+            .last_stat_check
+            .get(root)
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2))
+        {
+            return Vec::new();
+        }
+        self.unreported_changes(project, root)
+    }
+
     fn unreported_changes(&mut self, project: &Project, root: &str) -> Vec<String> {
+        self.last_stat_check
+            .insert(root.to_owned(), std::time::Instant::now());
         let mut changed = Vec::new();
         for relative in WATCHED.iter().filter(|glob| !glob.contains('*')) {
             let path = join(root, relative);
@@ -643,6 +659,8 @@ impl Laravel {
     fn forget_everything(&mut self) {
         self.hub_tables = None;
         self.facts_cache.clear();
+        self.findings_cache.clear();
+        self.last_stat_check.clear();
         self.ide_helper.clear();
         self.helpers_synced.clear();
         self.files.clear();
@@ -683,6 +701,9 @@ impl Laravel {
         }
         if invalidates_facts(&rel_path) {
             self.facts_cache.remove(&root);
+            self.findings_cache.clear();
+        } else {
+            self.findings_cache.remove(path);
         }
         self.live.remove(path);
         self.stamps.remove(path);
@@ -1313,12 +1334,7 @@ impl Laravel {
         if depth > 4 {
             return None;
         }
-        let models: BTreeSet<String> = self
-            .cache
-            .get(RefKind::Model, project, root)
-            .iter()
-            .map(|e| e.key.clone())
-            .collect();
+        let model_entries = self.cache.get(RefKind::Model, project, root);
         let (mut current, mut shape) = match base {
             eloquent::Base::This => {
                 let scope = scope_of(text);
@@ -1377,7 +1393,7 @@ impl Laravel {
                 }
             }
         };
-        let mut is_model = models.contains(short_model(&current))
+        let mut is_model = model_entries.iter().any(|e| e.key == short_model(&current))
             || self.model_source(project, root, text, &current).is_some();
         if !is_model && path.is_empty() {
             return None;
@@ -1402,7 +1418,9 @@ impl Laravel {
                         false,
                     )
                 };
-                if models.contains(short_model(&next_fqn))
+                if model_entries
+                    .iter()
+                    .any(|e| e.key == short_model(&next_fqn))
                     || self.model_source(project, root, text, &next_fqn).is_some()
                 {
                     current = next_fqn;
@@ -1844,12 +1862,19 @@ impl Laravel {
             .map(|(_, _, src)| src.as_str())
             .unwrap_or("");
         if let Some(table) = self.model_table(project, root, &model) {
+            let model_casts: BTreeSet<String> = modeldoc::casts(model_text)
+                .into_iter()
+                .map(|(c, _)| c)
+                .collect();
             let columns: Vec<Entry> = self
                 .prefixed(RefKind::Column, project, root, &table)
                 .into_iter()
                 .map(|e| {
                     seen_fields.insert(e.key.to_ascii_lowercase());
-                    let cast = casts::resolve(project, root, model_text, &e.key);
+                    let cast = model_casts
+                        .contains(&e.key)
+                        .then(|| casts::resolve(project, root, model_text, &e.key))
+                        .flatten();
                     match (cast, e.detail.as_deref()) {
                         (Some(c), Some(d)) => Entry {
                             detail: Some(format!("{d} → {}", c.label)),
@@ -2853,12 +2878,13 @@ impl Laravel {
         }
     }
 
-    fn key_at(
+    fn key_of_arg(
         &mut self,
         project: &Project,
         root: &str,
         doc: &Document,
         cursor: usize,
+        arg: Option<php::StringArg>,
     ) -> Option<(Want, String, usize, usize)> {
         let blade = is_blade(&doc.path);
         if blade && let Some((kind, start, end)) = tag_at(&doc.text, cursor, &TAGS) {
@@ -2869,7 +2895,7 @@ impl Laravel {
                 end,
             ));
         }
-        let mut arg = php::arg_at(&doc.text, blade, cursor)?;
+        let mut arg = arg?;
         if !blade {
             self.infer_head(project, root, &doc.text, &mut arg);
         }
@@ -2886,11 +2912,23 @@ impl Laravel {
         Some((seg.want, key, arg.start + seg.start, arg.start + seg.end))
     }
 
+    fn key_at(
+        &mut self,
+        project: &Project,
+        root: &str,
+        doc: &Document,
+        cursor: usize,
+    ) -> Option<(Want, String, usize, usize)> {
+        let blade = is_blade(&doc.path);
+        let arg = php::arg_at(&doc.text, blade, cursor);
+        self.key_of_arg(project, root, doc, cursor, arg)
+    }
+
     fn inlay_hints_at(&mut self, doc: &Document, range: Range) -> Vec<InlayHint> {
         if is_env_file(&doc.path) {
             return Vec::new();
         }
-        let Some((project, root)) = self.laravel_project(&doc.path) else {
+        let Some((project, root)) = self.laravel_project_fast(&doc.path) else {
             return Vec::new();
         };
         let on = |key: &str| host::setting_bool(key).unwrap_or(true);
@@ -2902,10 +2940,13 @@ impl Laravel {
         if !routes_on && !config_on && !trans_on {
             return Vec::new();
         }
-        self.unreported_changes(&project, &root);
+        self.unreported_changes_throttled(&project, &root);
         let text = &doc.text;
         let own = project::rel(&root, &doc.path).replace('\\', "/");
         let blade = is_blade(&doc.path);
+        let lines = Lines::new(text);
+        let (vis_start, vis_end) =
+            lines.line_range_bytes(text.len(), range.start.line, range.end.line);
         let mut hints = Vec::new();
         if routes_on && !blade && own.starts_with("routes/") {
             hints.extend(inlays::route_definitions(text));
@@ -2915,74 +2956,140 @@ impl Laravel {
             && own.contains("Http/Controllers/")
             && let Some(class) = parse_class(text)
         {
-            let actions = self.cache.get(RefKind::RouteAction, &project, &root);
-            let mut by_method: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-            for e in actions.iter() {
-                let Some((owner, method)) = e.key.split_once('@') else {
-                    continue;
-                };
-                if owner.rsplit('\\').next() == Some(class.name.as_str()) {
-                    by_method
-                        .entry(method)
-                        .or_default()
-                        .push(e.detail.clone().unwrap_or_default());
+            let visible_methods: Vec<_> = class
+                .methods
+                .iter()
+                .filter(|m| m.public && m.body.0 > 0 && m.body.0 >= vis_start && m.start <= vis_end)
+                .collect();
+            if !visible_methods.is_empty() {
+                let actions = self.cache.get(RefKind::RouteAction, &project, &root);
+                let mut by_method: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+                for e in actions.iter() {
+                    let Some((owner, method)) = e.key.split_once('@') else {
+                        continue;
+                    };
+                    if owner.rsplit('\\').next() == Some(class.name.as_str()) {
+                        by_method
+                            .entry(method)
+                            .or_default()
+                            .push(e.detail.clone().unwrap_or_default());
+                    }
+                }
+                for method in visible_methods {
+                    let Some(label) = by_method
+                        .get(method.name.as_str())
+                        .and_then(|d| inlays::method_label(&method.name, d))
+                    else {
+                        continue;
+                    };
+                    hints.push(inlays::Hint {
+                        at: inlays::signature_end(text, method.start, method.body.0 - 1),
+                        label,
+                        tooltip: Some("Routes that run this method".into()),
+                    });
                 }
             }
-            for method in class.methods.iter().filter(|m| m.public && m.body.0 > 0) {
-                let Some(label) = by_method
-                    .get(method.name.as_str())
-                    .and_then(|d| inlays::method_label(&method.name, d))
-                else {
-                    continue;
-                };
-                hints.push(inlays::Hint {
-                    at: inlays::signature_end(text, method.start, method.body.0 - 1),
-                    label,
-                    tooltip: Some("Routes that run this method".into()),
+        }
+        let scope = scope_of(text);
+        let found_usages = inlays::collect_usages(
+            text, blade, &scope, vis_start, vis_end, routes_on, config_on, trans_on,
+        );
+        if !found_usages.is_empty() {
+            let (mut route_count, mut config_count, mut trans_count) = (0usize, 0usize, 0usize);
+            for (kind, _, _) in &found_usages {
+                match kind {
+                    RefKind::Route => route_count += 1,
+                    RefKind::Config => config_count += 1,
+                    RefKind::Translation => trans_count += 1,
+                    _ => {}
+                }
+            }
+            let empty = std::rc::Rc::new(Vec::new());
+            let route_entries = if route_count > 0 {
+                self.cache.get(RefKind::Route, &project, &root)
+            } else {
+                empty.clone()
+            };
+            let config_entries = if config_count > 0 {
+                self.cache.get(RefKind::Config, &project, &root)
+            } else {
+                empty.clone()
+            };
+            let trans_entries = if trans_count > 0 {
+                self.cache.get(RefKind::Translation, &project, &root)
+            } else {
+                empty
+            };
+            let route_map: Option<BTreeMap<&str, &Entry>> = (route_count >= 4).then(|| {
+                let mut m = BTreeMap::new();
+                for e in route_entries.iter() {
+                    m.entry(e.key.as_str()).or_insert(e);
+                }
+                m
+            });
+            let config_map: Option<BTreeMap<&str, &Entry>> = (config_count >= 4).then(|| {
+                let mut m = BTreeMap::new();
+                for e in config_entries.iter() {
+                    m.entry(e.key.as_str()).or_insert(e);
+                }
+                m
+            });
+            let trans_map: Option<BTreeMap<&str, (String, String)>> =
+                (trans_count >= 4).then(|| {
+                    let mut m = BTreeMap::new();
+                    for e in trans_entries.iter() {
+                        if !m.contains_key(e.key.as_str())
+                            && let Some(d) = e.detail.as_deref()
+                            && let Some(pair) = inlays::translation_label(d)
+                        {
+                            m.insert(e.key.as_str(), pair);
+                        }
+                    }
+                    m
                 });
+            for (kind, key, at) in found_usages {
+                let resolved = match kind {
+                    RefKind::Route => {
+                        let entry = match &route_map {
+                            Some(m) => m.get(key.as_str()).copied(),
+                            None => route_entries.iter().find(|e| e.key == key),
+                        };
+                        entry
+                            .and_then(|e| inlays::route_label(e.detail.as_deref()?))
+                            .map(|l| (l, None))
+                    }
+                    RefKind::Config => {
+                        let entry = match &config_map {
+                            Some(m) => m.get(key.as_str()).copied(),
+                            None => config_entries.iter().find(|e| e.key == key),
+                        };
+                        entry.and_then(|e| {
+                            let file = project::rel(&root, &e.location.path).replace('\\', "/");
+                            inlays::config_label(e.detail.as_deref()?, &file).map(|l| (l, None))
+                        })
+                    }
+                    RefKind::Translation => {
+                        let pair = match &trans_map {
+                            Some(m) => m.get(key.as_str()).cloned(),
+                            None => trans_entries
+                                .iter()
+                                .filter(|e| e.key == key)
+                                .find_map(|e| inlays::translation_label(e.detail.as_deref()?)),
+                        };
+                        pair.map(|(l, locale)| (l, Some(format!("Text in {locale}"))))
+                    }
+                    _ => None,
+                };
+                if let Some((label, tooltip)) = resolved {
+                    hints.push(inlays::Hint {
+                        at,
+                        label: inlays::shorten(&label),
+                        tooltip,
+                    });
+                }
             }
         }
-        let empty = std::rc::Rc::new(Vec::new());
-        let route_entries = if routes_on {
-            self.cache.get(RefKind::Route, &project, &root)
-        } else {
-            empty.clone()
-        };
-        let config_entries = if config_on {
-            self.cache.get(RefKind::Config, &project, &root)
-        } else {
-            empty.clone()
-        };
-        let trans_entries = if trans_on {
-            self.cache.get(RefKind::Translation, &project, &root)
-        } else {
-            empty
-        };
-        let scope = scope_of(text);
-        hints.extend(inlays::usages(
-            text,
-            blade,
-            &scope,
-            |kind, key| match kind {
-                RefKind::Route => route_entries
-                    .iter()
-                    .find(|e| e.key == key)
-                    .and_then(|e| inlays::route_label(e.detail.as_deref()?))
-                    .map(|l| (l, None)),
-                RefKind::Config => config_entries.iter().find(|e| e.key == key).and_then(|e| {
-                    let file = project::rel(&root, &e.location.path).replace('\\', "/");
-                    inlays::config_label(e.detail.as_deref()?, &file).map(|l| (l, None))
-                }),
-                RefKind::Translation => trans_entries
-                    .iter()
-                    .filter(|e| e.key == key)
-                    .find_map(|e| inlays::translation_label(e.detail.as_deref()?))
-                    .map(|(l, locale)| (l, Some(format!("Text in {locale}")))),
-                _ => None,
-            },
-        ));
         hints.sort_by_key(|h| h.at);
-        let lines = Lines::new(text);
         hints
             .into_iter()
             .filter_map(|h| {
@@ -3003,7 +3110,7 @@ impl Laravel {
         if is_env_file(&doc.path) {
             return None;
         }
-        let (project, root) = self.laravel_project(&doc.path)?;
+        let (project, root) = self.laravel_project_fast(&doc.path)?;
         let cursor = offset(&doc.text, at)?;
         let (want, key, start, end) = self.key_at(&project, &root, doc, cursor)?;
         let Want::Kind(kind) = want else {
@@ -3012,7 +3119,7 @@ impl Laravel {
         if key.is_empty() || doc.text.get(start..end) != Some(key.as_str()) {
             return None;
         }
-        self.unreported_changes(&project, &root);
+        self.unreported_changes_throttled(&project, &root);
         let (_, entries) = self.resolve(&want, &project, &root, doc);
         let found: Vec<Entry> = entries.into_iter().filter(|e| e.key == key).collect();
         let actions: Vec<String> = if kind == RefKind::Route {
@@ -3083,21 +3190,26 @@ impl Laravel {
         };
         let lines = Lines::new(text);
         let mut out = Vec::new();
+        let mut key_sets: BTreeMap<RefKind, BTreeSet<String>> = BTreeMap::new();
+        let mut trans_index: Option<TranslationIndex> = None;
+        let check_trans = host::setting_bool("missingTranslationInspection").unwrap_or(true);
+        let check_openapi = host::setting_bool("unknownOpenApiRefInspection").unwrap_or(true);
         for (seg, arg) in refs {
             if seg.want == Want::OpenApiRef {
                 let Some(component) = arg.value.strip_prefix("#/components/") else {
                     continue;
                 };
-                if !arg.closed || !host::setting_bool("unknownOpenApiRefInspection").unwrap_or(true)
-                {
+                if !arg.closed || !check_openapi {
                     continue;
                 }
-                if self
-                    .cache
-                    .get(RefKind::OpenApi, &project, &root)
-                    .iter()
-                    .any(|e| e.key == component)
-                {
+                let known_set = key_sets.entry(RefKind::OpenApi).or_insert_with(|| {
+                    self.cache
+                        .get(RefKind::OpenApi, &project, &root)
+                        .iter()
+                        .map(|e| e.key.clone())
+                        .collect()
+                });
+                if known_set.contains(component) {
                     continue;
                 }
                 out.push(
@@ -3112,32 +3224,59 @@ impl Laravel {
             }
             let Want::Kind(kind) = seg.want else { continue };
             let value = &arg.value[seg.start.min(arg.value.len())..seg.end.min(arg.value.len())];
-            if kind == RefKind::Translation
-                && arg.closed
-                && !arg.concat
-                && host::setting_bool("missingTranslationInspection").unwrap_or(true)
-            {
-                let (missing, _, _) = self.missing_locales(&project, &root, value);
-                if !missing.is_empty() {
-                    out.push(
-                        Diagnostic::new(
-                            lines.range(text, arg.start + seg.start, arg.start + seg.end),
-                            Severity::Warning,
-                            format!("Translation '{value}' is missing in {}", missing.join(", ")),
-                        )
-                        .code("laravel.missing-translation"),
-                    );
+            if kind == RefKind::Translation && arg.closed && !arg.concat && check_trans {
+                let (all_locales, by_key) = trans_index.get_or_insert_with(|| {
+                    let entries = self.cache.get(RefKind::Translation, &project, &root);
+                    let mut all = BTreeSet::new();
+                    let mut map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+                    for e in entries.iter() {
+                        let d = e.detail.as_deref().unwrap_or_default();
+                        let locale = d.split_once(": ").map_or(d, |(l, _)| l);
+                        if !locale.is_empty() {
+                            all.insert(locale.to_owned());
+                            map.entry(e.key.clone())
+                                .or_default()
+                                .insert(locale.to_owned());
+                        }
+                    }
+                    (all, map)
+                });
+                if all_locales.len() >= 2
+                    && let Some(have) = by_key.get(value)
+                {
+                    let missing: Vec<&str> =
+                        all_locales.difference(have).map(String::as_str).collect();
+                    if !missing.is_empty() {
+                        out.push(
+                            Diagnostic::new(
+                                lines.range(text, arg.start + seg.start, arg.start + seg.end),
+                                Severity::Warning,
+                                format!(
+                                    "Translation '{value}' is missing in {}",
+                                    missing.join(", ")
+                                ),
+                            )
+                            .code("laravel.missing-translation"),
+                        );
+                    }
                 }
                 continue;
             }
             if !arg.closed || arg.concat || !enabled(kind) || !refs::checkable(kind, value) {
                 continue;
             }
-            let entries = self.cache.get(kind, &project, &root);
             let known = if kind == RefKind::Config {
+                let entries = self.cache.get(kind, &project, &root);
                 !missing::config_unknown(&entries, value)
             } else {
-                entries.iter().any(|e| e.key == value)
+                let known_set = key_sets.entry(kind).or_insert_with(|| {
+                    self.cache
+                        .get(kind, &project, &root)
+                        .iter()
+                        .map(|e| e.key.clone())
+                        .collect()
+                });
+                known_set.contains(value)
             };
             if known {
                 continue;
@@ -3164,7 +3303,7 @@ impl Laravel {
                 )),
             );
         }
-        let found = self.findings(&project, &root, path, text);
+        let found = self.cached_findings(&project, &root, path, text);
         out.extend(Self::finding_diagnostics(text, &found));
         out.extend(self.missing_diagnostics(&project, &root, path, text));
         out
@@ -3483,7 +3622,8 @@ impl Providers for Laravel {
             return Vec::new();
         };
         let blade = is_blade(&doc.path);
-        if php::open_arg_at(&doc.text, blade, cursor).is_none()
+        let open_arg = php::open_arg_at(&doc.text, blade, cursor);
+        if open_arg.is_none()
             && let Some((members, start)) = container::members_at(&project, &doc.text, cursor)
         {
             let replace = Range::new(position(&doc.text, start), at);
@@ -3494,7 +3634,7 @@ impl Providers for Laravel {
         }
         if !self.cache.has_framework(&root) {
             let _task = host::begin_task("Indexing the Laravel project", false);
-            self.warm_up(&project, &root, COLD_BUDGET);
+            self.cache.load_framework(&project, &root);
         }
         self.unreported_changes(&project, &root);
         if is_env_file(&doc.path) {
@@ -3559,7 +3699,7 @@ impl Providers for Laravel {
             }
             static_items = found;
         }
-        if php::open_arg_at(&doc.text, blade, cursor).is_none()
+        if open_arg.is_none()
             && let Some(found) = self.eloquent_members(&project, &root, doc, cursor, at)
             && !found.is_empty()
         {
@@ -3619,7 +3759,7 @@ impl Providers for Laravel {
             );
         }
         if !blade
-            && php::open_arg_at(&doc.text, false, cursor).is_none()
+            && open_arg.is_none()
             && let Some(ctx) = members::context(&doc.text, cursor)
         {
             let scope = scope_of(&doc.text);
@@ -3631,7 +3771,7 @@ impl Providers for Laravel {
                 return out;
             }
         }
-        let Some(mut arg) = php::open_arg_at(&doc.text, blade, cursor) else {
+        let Some(mut arg) = open_arg else {
             return if blade {
                 Vec::new()
             } else {
@@ -3700,9 +3840,9 @@ impl Providers for Laravel {
         }
         if !self.cache.has_framework(&root) {
             let _task = host::begin_task("Indexing the Laravel project", false);
-            self.warm_up(&project, &root, COLD_BUDGET);
+            self.cache.load_framework(&project, &root);
         }
-        self.unreported_changes(&project, &root);
+        self.unreported_changes_throttled(&project, &root);
         if is_env_file(&doc.path) {
             let line_start = doc.text[..cursor].rfind('\n').map_or(0, |i| i + 1);
             let line = &doc.text[line_start..];
@@ -3723,9 +3863,11 @@ impl Providers for Laravel {
         if let Some(found) = self.config_key_usages(&project, &root, doc, cursor) {
             return found;
         }
-        if !is_blade(&doc.path)
-            && let Some(arg) = php::arg_at(&doc.text, false, cursor)
-            && let Some(key) = hubtabs::cache_key(&arg)
+        let blade = is_blade(&doc.path);
+        let arg_at_cursor = php::arg_at(&doc.text, blade, cursor);
+        if !blade
+            && let Some(arg) = arg_at_cursor.as_ref()
+            && let Some(key) = hubtabs::cache_key(arg)
             && project.read_file(&hubtabs::file_path("cache")).is_ok()
         {
             self.remember_hub_filter("cache", key);
@@ -3734,8 +3876,8 @@ impl Providers for Laravel {
                 range: Range::default(),
             }];
         }
-        if !is_blade(&doc.path)
-            && let Some(arg) = php::arg_at(&doc.text, false, cursor)
+        if !blade
+            && let Some(arg) = arg_at_cursor.as_ref()
             && arg.arg == 0
             && arg.callee.kind == php::CallKind::Static
             && arg.callee.class.as_deref() == Some("gate")
@@ -3744,7 +3886,7 @@ impl Providers for Laravel {
         {
             return renames::usage_locations(&project, &root, doc, RefKind::Ability, &arg.value);
         }
-        if !is_blade(&doc.path)
+        if !blade
             && let Some(name) = eloquent::scope_at(&doc.text, cursor)
             && let Some(model) = scope_of(&doc.text).class
         {
@@ -3755,28 +3897,22 @@ impl Providers for Laravel {
         if let Some(found) = self.declaration_usages(&project, &root, doc, cursor) {
             return found;
         }
-        if !is_blade(&doc.path)
-            && let Some(found) = container::definition(&project, &root, &doc.text, cursor)
-        {
+        if !blade && let Some(found) = container::definition(&project, &root, &doc.text, cursor) {
             return vec![found];
         }
-        if !is_blade(&doc.path)
-            && let Some(found) = self.factory_definition(&project, &root, doc, cursor)
-        {
+        if !blade && let Some(found) = self.factory_definition(&project, &root, doc, cursor) {
             return found;
         }
-        if !is_blade(&doc.path)
-            && let Some(found) = self.scope_call_definition(&project, &root, doc, cursor)
-        {
+        if !blade && let Some(found) = self.scope_call_definition(&project, &root, doc, cursor) {
             return found;
         }
-        let blade = is_blade(&doc.path);
-        if php::arg_at(&doc.text, blade, cursor).is_none()
+        if arg_at_cursor.is_none()
             && let Some(found) = self.eloquent_definition(&project, &root, doc, cursor)
         {
             return found;
         }
-        let Some((want, key, ..)) = self.key_at(&project, &root, doc, cursor) else {
+        let Some((want, key, ..)) = self.key_of_arg(&project, &root, doc, cursor, arg_at_cursor)
+        else {
             return Vec::new();
         };
         let (_, entries) = self.resolve(&want, &project, &root, doc);
@@ -3792,17 +3928,42 @@ impl Providers for Laravel {
     }
 
     fn line_markers(&mut self, doc: &Document) -> Vec<LineMarker> {
+        let started = std::time::Instant::now();
         self.publish_live(doc);
-        let Some((project, root, refs)) = self.references(doc) else {
+        let Some((project, root)) = self.laravel_project_fast(&doc.path) else {
             return Vec::new();
         };
         self.remember_original(&root, &doc.path, &doc.text, false);
-        self.read_project(&project, &root, PROVIDER_SLICE);
+        if started.elapsed() < std::time::Duration::from_millis(5) {
+            self.read_project(&project, &root, PROVIDER_SLICE);
+        }
+        let bytes = doc.text.as_bytes();
+        let has_marker_kw = [
+            b"route".as_slice(),
+            b"view",
+            b"include",
+            b"extends",
+            b"component",
+            b"each",
+        ]
+        .iter()
+        .any(|kw| {
+            bytes.len() >= kw.len() && bytes.windows(kw.len()).any(|w| w.eq_ignore_ascii_case(kw))
+        });
+        if !has_marker_kw {
+            return Vec::new();
+        }
+        let Some((_, _, refs)) = self.references(doc) else {
+            return Vec::new();
+        };
         let lines = Lines::new(&doc.text);
+        let mut routes_cache: Option<std::rc::Rc<Vec<Entry>>> = None;
+        let mut views_cache: Option<std::rc::Rc<Vec<Entry>>> = None;
         let mut out = Vec::new();
         for (seg, arg) in refs {
             if seg.want == Want::Kind(RefKind::Route) && arg.closed && !arg.value.is_empty() {
-                let routes = self.cache.get(RefKind::Route, &project, &root);
+                let routes = routes_cache
+                    .get_or_insert_with(|| self.cache.get(RefKind::Route, &project, &root));
                 if let Some(entry) = routes.iter().find(|e| e.key == arg.value) {
                     out.push(LineMarker {
                         line: lines.position(&doc.text, arg.start).line,
@@ -3820,7 +3981,8 @@ impl Providers for Laravel {
             if seg.want != Want::Kind(RefKind::View) || !arg.closed {
                 continue;
             }
-            let views = self.cache.get(RefKind::View, &project, &root);
+            let views =
+                views_cache.get_or_insert_with(|| self.cache.get(RefKind::View, &project, &root));
             let Some(entry) = views.iter().find(|e| e.key == arg.value) else {
                 continue;
             };
@@ -4037,6 +4199,9 @@ impl openidea_plugin::Plugin for Laravel {
                         self.hub_tables = None;
                         if invalidates_facts(&rel_path) {
                             self.facts_cache.remove(&root);
+                            self.findings_cache.clear();
+                        } else {
+                            self.findings_cache.remove(path);
                         }
                         self.live.remove(path);
                         self.reindex_usages(&project, &root, path);
@@ -8666,5 +8831,67 @@ class OrderController
             .map(|p| p.name.as_str())
             .collect();
         assert_eq!(names, ["new_col"]);
+    }
+
+    #[test]
+    fn findings_cache_reuses_results_on_cursor_moves_and_invalidates_on_edits() {
+        let host = setup();
+        let mut plugin = Laravel::default();
+        let project = project::project_of("/project/app/Http/Controllers/A.php").unwrap();
+        let path = "/project/app/Http/Controllers/A.php";
+        let text = "<?php\nUser::where('emial', 'x')->get();\n";
+
+        let first = plugin.cached_findings(&project, "/project", path, text);
+        let second = plugin.cached_findings(&project, "/project", path, text);
+        assert!(
+            std::rc::Rc::ptr_eq(&first, &second),
+            "repeated calls with identical text must reuse cached findings"
+        );
+        assert_eq!(first.len(), 1);
+
+        let edited = "<?php\nUser::where('email', 'x')->get();\n";
+        let after_edit = plugin.cached_findings(&project, "/project", path, edited);
+        assert!(!std::rc::Rc::ptr_eq(&first, &after_edit));
+        assert!(after_edit.is_empty());
+
+        host.set_setting("unknownColumnInspection", "false");
+        let after_toggle = plugin.cached_findings(&project, "/project", path, text);
+        assert!(!std::rc::Rc::ptr_eq(&first, &after_toggle));
+        assert!(after_toggle.is_empty());
+        host.set_setting("unknownColumnInspection", "true");
+
+        let refreshed = plugin.cached_findings(&project, "/project", path, text);
+        plugin.handle_events(
+            &[Event::FileSaved("/project/app/Models/User.php".into())],
+            &host.invocation(),
+        );
+        let after_model_save = plugin.cached_findings(&project, "/project", path, text);
+        assert!(
+            !std::rc::Rc::ptr_eq(&refreshed, &after_model_save),
+            "saving a model must invalidate findings_cache"
+        );
+    }
+
+    #[test]
+    fn inlay_hints_skips_unrelated_indexes_when_viewport_has_no_usages() {
+        let _host = setup();
+        let mut plugin = Laravel::default();
+        let text = "<?php\nnamespace App\\Services;\n\nclass PlainService\n{\n    public function add(int $a, int $b): int\n    {\n        return $a + $b;\n    }\n}\n";
+        let d = doc("app/Services/PlainService.php", text);
+        let visible = Range::new(Position::new(0, 0), Position::new(20, 0));
+        assert!(plugin.inlay_hints(&d, visible).is_empty());
+        assert!(plugin.cache.built_len("/project", RefKind::Route).is_none());
+        assert!(
+            plugin
+                .cache
+                .built_len("/project", RefKind::Config)
+                .is_none()
+        );
+        assert!(
+            plugin
+                .cache
+                .built_len("/project", RefKind::Translation)
+                .is_none()
+        );
     }
 }

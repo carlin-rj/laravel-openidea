@@ -453,8 +453,16 @@ impl Cache {
             None if kind == RefKind::SocialiteDriver => {
                 packages::socialite(&self.get(RefKind::Config, project, root))
             }
-            None if kind == RefKind::Rule => rules::entries(&self.framework(root)),
+            None if kind == RefKind::Rule => {
+                if !self.has_framework(root) {
+                    self.load_framework(project, root);
+                }
+                rules::entries(&self.framework(root))
+            }
             None if kind == RefKind::Middleware => {
+                if !self.has_framework(root) {
+                    self.load_framework(project, root);
+                }
                 middleware::index(project, root, &self.framework(root))
             }
             None => build(kind, project, root, &self.locale),

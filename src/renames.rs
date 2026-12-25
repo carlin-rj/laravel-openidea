@@ -121,7 +121,17 @@ pub struct Str {
 }
 
 pub fn string_at(text: &str, cursor: usize) -> Option<Str> {
-    let tokens = php::tokenize(text, 0, text.len());
+    let cursor = cursor.min(text.len());
+    if !text.is_char_boundary(cursor) {
+        return None;
+    }
+    let line_start = text[..cursor].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[cursor..].find('\n').map_or(text.len(), |i| cursor + i);
+    let line = &text[line_start..line_end];
+    if !line.contains('\'') && !line.contains('"') {
+        return None;
+    }
+    let tokens = php::tokenize(text, line_start, line_end);
     tokens.iter().find_map(|t| {
         let Kind::Str { value, .. } = &t.kind else {
             return None;
@@ -1009,6 +1019,15 @@ mod tests {
             "{keys:?}"
         );
         assert_eq!(defined_keys("app/Models/User.php", ""), None);
+    }
+
+    #[test]
+    fn string_at_scans_only_the_cursor_line() {
+        let text = "<?php\n$a = 1 + 2;\nreturn route('admin.users');\n";
+        assert!(string_at(text, text.find("1 + 2").unwrap()).is_none());
+        let found = string_at(text, text.find("admin.users").unwrap() + 2).unwrap();
+        assert_eq!(found.value, "admin.users");
+        assert_eq!(&text[found.start..found.end], "admin.users");
     }
 
     #[test]
