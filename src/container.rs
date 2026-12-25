@@ -890,30 +890,18 @@ pub(crate) fn find_member_in_fqn(
     None
 }
 
-/// Resolve a class name referenced in `caller_text` via Composer PSR-4 and confirm
-/// it inherits from an Eloquent model base (walking up to 8 project-local hops).
-/// Returns `(fqn, rel_path, source)`.
-pub(crate) fn resolve_project_model(
-    project: &Project,
-    caller_text: &str,
-    class_name: &str,
-) -> Option<(String, String, String)> {
-    let fqn = resolve_class_fqn(caller_text, class_name)?;
+pub(crate) fn is_eloquent_class(project: &Project, fqn: &str, src: &str) -> bool {
     let project_map = project_psr4(project);
-    let (rel_path, src) = casts::file_of(project, &project_map, &fqn)?;
-
     let mut queue = VecDeque::new();
     let mut visited = BTreeSet::new();
-    queue.push_back((fqn.clone(), src.clone()));
-    let mut is_eloquent = false;
+    queue.push_back((fqn.to_owned(), src.to_owned()));
     while let Some((cur_fqn, cur_src)) = queue.pop_front() {
         let clean = cur_fqn.trim_start_matches('\\').to_owned();
         if visited.len() >= 8 || !visited.insert(clean.clone()) {
             continue;
         }
         if crate::index::parse_class(&cur_src).is_some_and(|c| crate::index::is_model(&c)) {
-            is_eloquent = true;
-            break;
+            return true;
         }
         let parsed = parse_type(&cur_src);
         let (ns, imports) = indexer::imports(&cur_src);
@@ -935,18 +923,28 @@ pub(crate) fn resolve_project_model(
                 )
                 || short.ends_with("Model")
             {
-                is_eloquent = true;
-                break;
+                return true;
             }
             if let Some((_, p_src)) = casts::file_of(project, &project_map, &parent_fqn) {
                 queue.push_back((parent_fqn, p_src));
             }
         }
-        if is_eloquent {
-            break;
-        }
     }
-    is_eloquent.then_some((fqn, rel_path, src))
+    false
+}
+
+/// Resolve a class name referenced in `caller_text` via Composer PSR-4 and confirm
+/// it inherits from an Eloquent model base (walking up to 8 project-local hops).
+/// Returns `(fqn, rel_path, source)`.
+pub(crate) fn resolve_project_model(
+    project: &Project,
+    caller_text: &str,
+    class_name: &str,
+) -> Option<(String, String, String)> {
+    let fqn = resolve_class_fqn(caller_text, class_name)?;
+    let project_map = project_psr4(project);
+    let (rel_path, src) = casts::file_of(project, &project_map, &fqn)?;
+    is_eloquent_class(project, &fqn, &src).then_some((fqn, rel_path, src))
 }
 
 /// Resolve public members (instance methods, properties, enum cases) for completion
@@ -1281,7 +1279,373 @@ fn assigned_container_class(tokens: &[Token], var_name: &str) -> Option<String> 
     found
 }
 
-fn resolve_class_fqn(text: &str, raw_class: &str) -> Option<String> {
+pub(crate) fn resolve_property_type(
+    project: &Project,
+    fqn: &str,
+    prop_name: &str,
+) -> Option<String> {
+    resolve_property_type_seeded(project, fqn, prop_name, None)
+}
+
+pub(crate) fn resolve_property_type_seeded(
+    project: &Project,
+    fqn: &str,
+    prop_name: &str,
+    seed_src: Option<&str>,
+) -> Option<String> {
+    let project_map = project_psr4(project);
+    let root_fqn = fqn.trim_start_matches('\\').to_owned();
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    queue.push_back(root_fqn.clone());
+
+    while let Some(cur_fqn) = queue.pop_front() {
+        let clean = cur_fqn.trim_start_matches('\\').to_owned();
+        if is_eloquent_base(&clean) {
+            continue;
+        }
+        if visited.len() >= MAX_TYPE_HOPS || !visited.insert(clean.clone()) {
+            continue;
+        }
+        let src = match casts::file_of(project, &project_map, &clean) {
+            Some((_, src)) => src,
+            None if clean == root_fqn => match seed_src {
+                Some(s) => s.to_owned(),
+                None => continue,
+            },
+            None => continue,
+        };
+        let (ns, imports) = indexer::imports(&src);
+        let ns = if ns.is_empty() {
+            clean
+                .rsplit_once('\\')
+                .map(|(n, _)| n.to_owned())
+                .unwrap_or_default()
+        } else {
+            ns
+        };
+        if let Some(raw_ty) = property_type_in_source(&src, prop_name) {
+            return Some(resolve_type_name(&raw_ty, &clean, &ns, &imports));
+        }
+        let parsed = parse_type(&src);
+        for trait_name in parsed.traits {
+            queue.push_back(indexer::resolve(&trait_name, &ns, &imports));
+        }
+        for parent in parsed.parents {
+            queue.push_back(indexer::resolve(&parent, &ns, &imports));
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_method_return_type(
+    project: &Project,
+    fqn: &str,
+    method_name: &str,
+) -> Option<(String, bool)> {
+    let project_map = project_psr4(project);
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    queue.push_back(fqn.trim_start_matches('\\').to_owned());
+
+    while let Some(cur_fqn) = queue.pop_front() {
+        let clean = cur_fqn.trim_start_matches('\\').to_owned();
+        if is_eloquent_base(&clean) {
+            continue;
+        }
+        if visited.len() >= MAX_TYPE_HOPS || !visited.insert(clean.clone()) {
+            continue;
+        }
+        let Some((_, src)) = casts::file_of(project, &project_map, &clean) else {
+            continue;
+        };
+        let (ns, imports) = indexer::imports(&src);
+        let ns = if ns.is_empty() {
+            clean
+                .rsplit_once('\\')
+                .map(|(n, _)| n.to_owned())
+                .unwrap_or_default()
+        } else {
+            ns
+        };
+        if let Some((raw_ty, many)) = method_return_type_in_source(&src, method_name) {
+            return Some((resolve_type_name(&raw_ty, &clean, &ns, &imports), many));
+        }
+        let parsed = parse_type(&src);
+        for trait_name in parsed.traits {
+            queue.push_back(indexer::resolve(&trait_name, &ns, &imports));
+        }
+        for parent in parsed.parents {
+            queue.push_back(indexer::resolve(&parent, &ns, &imports));
+        }
+    }
+    None
+}
+
+fn resolve_type_name(
+    raw: &str,
+    own_fqn: &str,
+    ns: &str,
+    imports: &BTreeMap<String, String>,
+) -> String {
+    let clean = raw.trim().trim_start_matches('?');
+    if matches!(
+        clean.to_ascii_lowercase().as_str(),
+        "self" | "static" | "$this"
+    ) {
+        return own_fqn.trim_start_matches('\\').to_owned();
+    }
+    indexer::resolve(clean, ns, imports)
+}
+
+fn pick_class_type(raw: &str) -> Option<(String, bool)> {
+    for part in raw.split('|') {
+        let clean = part.trim().trim_start_matches('?');
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(elem) = clean.strip_suffix("[]")
+            && let Some((cls, _)) = pick_class_type(elem)
+        {
+            return Some((cls, true));
+        }
+        if let Some(lt) = clean.find('<')
+            && let Some(gt) = clean.rfind('>')
+            && gt > lt
+        {
+            let outer = clean[..lt].trim().rsplit('\\').next().unwrap_or("");
+            if matches!(
+                outer.to_ascii_lowercase().as_str(),
+                "collection"
+                    | "array"
+                    | "iterable"
+                    | "list"
+                    | "paginator"
+                    | "lengthawarepaginator"
+                    | "simplepaginator"
+                    | "cursorpaginator"
+                    | "lazycollection"
+            ) {
+                let inner = &clean[lt + 1..gt];
+                let last_arg = inner.rsplit(',').next().unwrap_or(inner).trim();
+                if let Some((cls, _)) = pick_class_type(last_arg) {
+                    return Some((cls, true));
+                }
+            }
+            if outer.eq_ignore_ascii_case("builder") {
+                let inner = &clean[lt + 1..gt];
+                let first_arg = inner.split(',').next().unwrap_or(inner).trim();
+                if let Some((cls, _)) = pick_class_type(first_arg) {
+                    return Some((cls, false));
+                }
+            }
+            continue;
+        }
+        if matches!(
+            clean.to_ascii_lowercase().as_str(),
+            "null"
+                | "void"
+                | "never"
+                | "mixed"
+                | "bool"
+                | "boolean"
+                | "true"
+                | "false"
+                | "int"
+                | "integer"
+                | "float"
+                | "double"
+                | "string"
+                | "array"
+                | "object"
+                | "callable"
+                | "iterable"
+                | "resource"
+        ) {
+            continue;
+        }
+        let short = clean.rsplit('\\').next().unwrap_or(clean);
+        if short.chars().next().is_some_and(char::is_uppercase)
+            || matches!(
+                clean.to_ascii_lowercase().as_str(),
+                "self" | "static" | "$this"
+            )
+        {
+            return Some((clean.to_owned(), false));
+        }
+    }
+    None
+}
+
+fn docblock_tag_value(text: &str, before_byte: usize, tag: &str) -> Option<String> {
+    let prefix = text.get(..before_byte)?;
+    let header_start = prefix.rfind(['}', ';', '{']).map_or(0, |i| i + 1);
+    let pre = &prefix[header_start..];
+    let doc_open = pre.rfind("/**")?;
+    let doc_close = pre[doc_open..].find("*/")?;
+    let doc = &pre[doc_open..doc_open + doc_close + 2];
+    for line in doc.lines() {
+        let trimmed = line.trim();
+        if let Some(at) = trimmed.find(tag) {
+            let rest = trimmed[at + tag.len()..].trim();
+            if !rest.is_empty() {
+                return Some(rest.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn property_type_in_source(text: &str, prop_name: &str) -> Option<String> {
+    let tokens = tokenize(text, 0, text.len());
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i].kind {
+            Kind::Open('{') => depth += 1,
+            Kind::Close('}') => depth = depth.saturating_sub(1),
+            Kind::Ident(w) if depth == 1 && w.eq_ignore_ascii_case("function") => {
+                if ident(&tokens, i + 1).is_some_and(|n| n == "__construct")
+                    && let Some(off) = tokens
+                        .iter()
+                        .skip(i + 2)
+                        .position(|t| t.kind == Kind::Open('('))
+                {
+                    let open = i + 2 + off;
+                    let close = matching_close(&tokens, open);
+                    let mut p = open + 1;
+                    while p < close {
+                        if let Kind::Var(v) = &tokens[p].kind
+                            && v == prop_name
+                        {
+                            let mut start = p;
+                            while start > open + 1
+                                && !matches!(tokens[start - 1].kind, Kind::Comma | Kind::Open('('))
+                            {
+                                start -= 1;
+                            }
+                            let ty_str = text[tokens[start].start..tokens[p].start]
+                                .split_whitespace()
+                                .filter(|w| {
+                                    !matches!(
+                                        w.to_ascii_lowercase().as_str(),
+                                        "public" | "protected" | "private" | "readonly" | "static"
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            if let Some((cls, false)) = pick_class_type(&ty_str) {
+                                return Some(cls);
+                            }
+                        }
+                        p += 1;
+                    }
+                    i = close;
+                }
+            }
+            Kind::Var(v) if depth == 1 && v == prop_name => {
+                let mut start = i;
+                while start > 0
+                    && !matches!(
+                        tokens[start - 1].kind,
+                        Kind::Semicolon | Kind::Open('{') | Kind::Close('}')
+                    )
+                {
+                    start -= 1;
+                }
+                let ty_str = text[tokens[start].start..tokens[i].start]
+                    .split_whitespace()
+                    .filter(|w| {
+                        !matches!(
+                            w.to_ascii_lowercase().as_str(),
+                            "public" | "protected" | "private" | "readonly" | "static" | "var"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if let Some((cls, false)) = pick_class_type(&ty_str) {
+                    return Some(cls);
+                }
+                if let Some(val) = docblock_tag_value(text, tokens[start].start, "@var ")
+                    && let Some((cls, false)) =
+                        pick_class_type(val.split_whitespace().next().unwrap_or(""))
+                {
+                    return Some(cls);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn method_return_type_in_source(text: &str, method_name: &str) -> Option<(String, bool)> {
+    let tokens = tokenize(text, 0, text.len());
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i].kind {
+            Kind::Open('{') => depth += 1,
+            Kind::Close('}') => depth = depth.saturating_sub(1),
+            Kind::Ident(w) if depth == 1 && w.eq_ignore_ascii_case("function") => {
+                let mut name_idx = i + 1;
+                if let Some(tok) = tokens.get(name_idx)
+                    && tok.kind == Kind::Other
+                    && text.get(tok.start..tok.end) == Some("&")
+                {
+                    name_idx += 1;
+                }
+                if ident(&tokens, name_idx).is_some_and(|n| n.eq_ignore_ascii_case(method_name)) {
+                    let mut k = name_idx + 1;
+                    while k < tokens.len() && tokens[k].kind != Kind::Open('(') {
+                        k += 1;
+                    }
+                    if k < tokens.len() {
+                        let close = matching_close(&tokens, k);
+                        let mut ret_start = None;
+                        let mut b = close + 1;
+                        while b < tokens.len()
+                            && !matches!(tokens[b].kind, Kind::Open('{') | Kind::Semicolon)
+                        {
+                            if tokens[b].kind == Kind::Colon && ret_start.is_none() {
+                                ret_start = Some(tokens[b].end);
+                            }
+                            b += 1;
+                        }
+                        if let Some(doc_ret) =
+                            docblock_tag_value(text, tokens[i].start, "@return ")
+                            && let Some((cls, many)) = pick_class_type(&doc_ret)
+                            && (many || ret_start.is_none())
+                        {
+                            return Some((cls, many));
+                        }
+                        if let Some(rs) = ret_start
+                            && let Some(end_tok) = tokens.get(b)
+                        {
+                            let raw = text[rs..end_tok.start].trim();
+                            if let Some(found) = pick_class_type(raw) {
+                                return Some(found);
+                            }
+                        }
+                        if let Some(doc_ret) =
+                            docblock_tag_value(text, tokens[i].start, "@return ")
+                            && let Some(found) = pick_class_type(&doc_ret)
+                        {
+                            return Some(found);
+                        }
+                        return None;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(crate) fn resolve_class_fqn(text: &str, raw_class: &str) -> Option<String> {
     let (ns, imports) = indexer::imports(text);
     resolve_with_imports(text, raw_class, &ns, &imports)
 }
@@ -1926,5 +2290,87 @@ class OrderController
         let (m, _) = members_at(&p, local_complete, local_complete.len()).expect("$fs-> members");
         let names: Vec<&str> = m.methods.iter().map(|(n, _, _)| n.as_str()).collect();
         assert!(names.contains(&"url"), "{names:?}");
+    }
+
+    #[test]
+    fn resolves_property_types_and_method_return_types() {
+        let host = MockHost::install();
+        host.add_file(
+            "composer.json",
+            r#"{"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Services/WorkOrderService.php",
+            r#"<?php
+namespace App\Services;
+
+use App\Models\WorkOrder;
+
+class WorkOrderService
+{
+    public function find(int $id): ?WorkOrder { return null; }
+
+    /**
+     * @return \Illuminate\Database\Eloquent\Collection<int, WorkOrder>
+     */
+    public function list() { return collect(); }
+}
+"#,
+        );
+        host.add_file(
+            "app/Http/Controllers/WorkOrderController.php",
+            r#"<?php
+namespace App\Http\Controllers;
+
+use App\Models\WorkOrder;
+use App\Services\WorkOrderService;
+
+class WorkOrderController
+{
+    /** @var WorkOrder */
+    private $docOrder;
+
+    protected ?WorkOrder $typedOrder = null;
+
+    public function __construct(private readonly WorkOrderService $workOrderService) {}
+}
+"#,
+        );
+        let p = project();
+        assert_eq!(
+            resolve_property_type(
+                &p,
+                "App\\Http\\Controllers\\WorkOrderController",
+                "workOrderService"
+            )
+            .as_deref(),
+            Some("App\\Services\\WorkOrderService")
+        );
+        assert_eq!(
+            resolve_property_type(
+                &p,
+                "App\\Http\\Controllers\\WorkOrderController",
+                "typedOrder"
+            )
+            .as_deref(),
+            Some("App\\Models\\WorkOrder")
+        );
+        assert_eq!(
+            resolve_property_type(
+                &p,
+                "App\\Http\\Controllers\\WorkOrderController",
+                "docOrder"
+            )
+            .as_deref(),
+            Some("App\\Models\\WorkOrder")
+        );
+        assert_eq!(
+            resolve_method_return_type(&p, "App\\Services\\WorkOrderService", "find"),
+            Some(("App\\Models\\WorkOrder".into(), false))
+        );
+        assert_eq!(
+            resolve_method_return_type(&p, "App\\Services\\WorkOrderService", "list"),
+            Some(("App\\Models\\WorkOrder".into(), true))
+        );
     }
 }
