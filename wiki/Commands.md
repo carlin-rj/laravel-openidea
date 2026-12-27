@@ -40,7 +40,7 @@ Laravel OpenIDEA adds eleven `Laravel:` commands to OpenIDEA. They run from the 
 1. Forgets every cached index and which projects are Laravel projects.
 2. Checks the current project again: without a project it fails with "open a Laravel project first", and in a project without `artisan` and `laravel/framework` with "this project is not a Laravel application".
 3. Reads the Laravel version from `composer.lock` again and updates the status bar.
-4. Rebuilds the indexes as a background task (*Indexing the Laravel project*) for at most **3.5 seconds**, then rereads the project's PHP files for the [gutter usages](Gutter-Usages.md) and the class lists with whatever time is left (at most 2.5 seconds of it).
+4. Rebuilds the indexes as a background task (*Indexing the Laravel project*) for at most **1.2 seconds**, then rereads the project's PHP files for the [gutter usages](Gutter-Usages.md) and the class lists with whatever time is left (at most 350 ms of it).
 5. Reports what it found, such as "Indexed 395 config keys, 6 routes, …", one count per non-empty index. When everything fit in the time it adds "N facades and helpers"; when it didn't, it ends with "; the rest keeps indexing in the background", and the remaining indexes are built in slices when you open, focus or save a file, or on demand when a feature needs one.
 
 You rarely need it: files you save, files changed on disk and git branch switches refresh the affected indexes on their own (see [How it works](How-It-Works.md)). Use it after changes the IDE can't report, or when something looks stale.

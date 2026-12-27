@@ -86,16 +86,38 @@ pub fn read_listed(project: &Project, path: &str) -> Result<String, Error> {
         .inspect_err(|e| audit::warn(&format!("reading {path}"), e))
 }
 
+const LUMEN: &str = "laravel/lumen-framework";
+
 pub fn is_laravel(project: &Project) -> bool {
     project.read_file("artisan").is_ok()
-        && project
-            .read_file("composer.json")
-            .is_ok_and(|c| c.contains("laravel/framework") || c.contains("laravel/laravel"))
+        && project.read_file("composer.json").is_ok_and(|c| {
+            c.contains("laravel/framework") || c.contains("laravel/laravel") || c.contains(LUMEN)
+        })
+}
+
+pub fn is_lumen(project: &Project) -> bool {
+    project
+        .read_file("composer.json")
+        .is_ok_and(|c| c.contains(LUMEN) && !c.contains("\"laravel/framework\""))
+}
+
+pub fn framework_label(project: &Project) -> String {
+    if let Some(version) = laravel_version(project) {
+        return format!("Laravel {version}");
+    }
+    if !is_lumen(project) {
+        return "Laravel".to_owned();
+    }
+    locked_version(project, LUMEN).map_or_else(|| "Lumen".to_owned(), |v| format!("Lumen {v}"))
 }
 
 pub fn laravel_version(project: &Project) -> Option<String> {
+    locked_version(project, "laravel/framework")
+}
+
+fn locked_version(project: &Project, package: &str) -> Option<String> {
     let lock = project.read_file("composer.lock").ok()?;
-    let at = lock.find("\"name\": \"laravel/framework\"")?;
+    let at = lock.find(&format!("\"name\": \"{package}\""))?;
     let rest = &lock[at..];
     let v = rest.find("\"version\": \"")? + 12;
     let end = rest[v..].find('"')? + v;

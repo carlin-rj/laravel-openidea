@@ -42,7 +42,7 @@ The string under the cursor is recognised by the call it is passed to (see each 
 | Disk, cache store, queue connection, log channel, database connection, mailer, guard, password broker, broadcaster | its entry in the `config/` file — [Drivers and connections](Drivers-and-Connections.md) |
 | Column in `where('…')`, `orderBy('…')`, `create(['…' => …])`, `$fillable`… | the migration line that creates the column — [Eloquent columns and relations](Eloquent-Columns-and-Relations.md) |
 | Relation in `with('…')`, `whereHas('…')`, `$with`… (each segment of `posts.comments`) | the relation method in the model |
-| Controller method in `[OrderController::class, 'show']`, `Route::get(…, [Controller::class, '…'])`, `action()` | the method in the controller |
+| Controller method in `[OrderController::class, 'show']`, `Route::get(…, [Controller::class, '…'])`, `'Controller@method'`, `'Sub\Controller@method'`, `['uses' => '…']`, `Route::controller(…)->group(…)`, `action()` | the controller class (class half of `'Controller@method'` or resource controller string) or method (following parent controllers in the project) |
 | Artisan command in `Artisan::call()`, `$schedule->command()` | where the command is declared |
 | Broadcast channel, Spatie role or permission, Sanctum token ability, Inertia page, Vite or `asset()` file, path helper argument | where it is defined, or the file itself — [Packages](Packages.md), [Helpers](Helpers.md), [Front-end files](Frontend-Files.md) |
 | swagger-php `ref: '#/components/schemas/…'` | the class that declares the schema |
@@ -76,11 +76,17 @@ Click on the name after `<x-` or `<livewire:`.
 | --- | --- |
 | The name of a class, enum, interface or trait declaration, in a file under `app/` or `database/` | every place in the project that uses it — [Gutter usages](Gutter-Usages.md#ctrlclick-on-the-class-name) |
 | The method name of a scope (`scopePublished`, or a `#[Scope]` method) | every call of that scope — [Scopes](Scopes.md) |
+| A public controller method name in `app/Http/Controllers/` or in the controllers of an enabled [module](Modules.md) | every route action that points to it |
 | The ability in `Gate::define('…')` | every `Gate::allows()`/`denies()`/…, `authorize()`, `can()`/`cannot()`, `@can` and `can:` middleware that uses it — [Middleware, gates and policies](Middleware-Gates-and-Policies.md) |
+| An array key in `config/**/*.php` | every `config('…')` and `Config::…` usage in PHP and Blade, including child keys under a parent array — [Config keys](Config-Keys.md#ctrlclick) |
 
 ### Route files
 
-In a file under `routes/`, Ctrl+click on a route's name (`->name('orders.show')`) or on its URI (`'/orders/{order}'`) opens the controller method the route points to (`[OrderController::class, 'show']`, or `__invoke` for an invokable controller).
+In a file under `routes/` (or in the route files of an enabled [module](Modules.md) or a [Lumen](Lumen.md) app), Ctrl+click on a route's name (`->name('orders.show')`), on its URI (`'/orders/{order}'`), or on its action string opens the target controller class or method (`[OrderController::class, 'show']`, `'OrderController@show'`, `'Sub\OrderController@show'` under `Route::namespace(...)`, `Route::group(['namespace' => …])`, or a module's `RouteServiceProvider::$moduleNamespace`, `['uses' => '…']`, `Route::controller(…)->group(…)`, `Route::resource('…', 'Controller')`, or `__invoke` for an invokable controller). On `'Controller@method'`, clicking before `@` opens the class declaration and clicking `@method` opens the method (walking parent controllers inside the project when inherited).
+
+### Container-resolved method calls
+
+Ctrl+click on a method call resolved through the service container (`app(OrderService::class)->process()`, `resolve(OrderService::class)->process()`, `App::make(OrderService::class)->process()`, `app()->make(...)`, or a local variable `$service = app(OrderService::class); $service->process()`) opens that method on the resolved class, interface, trait, or parent class.
 
 ### Cache keys
 
@@ -93,7 +99,7 @@ In `.env`, `.env.example` and the other `.env.*` files, Ctrl+click on a key (als
 ## Details
 
 - The plugin answers definitions in PHP, Blade and dotenv files. JSON, NEON, XML and JavaScript files get completion only.
-- The checks run in this order, and the first that matches wins: `.env` keys, cache keys, `Gate::define()` abilities, scope declarations, class declarations, factories, scope calls, route files, Eloquent members, then strings and Blade tags. That is why, in a route file, Ctrl+click on a route name opens the controller rather than the route itself.
+- The checks run in this order, and the first that matches wins: `.env` keys, `config/` array keys, cache keys, `Gate::define()` abilities, scope declarations, class declarations, factories, scope calls, route files, Eloquent members, then strings and Blade tags. That is why, in a route file, Ctrl+click on a route name opens the controller rather than the route itself.
 - Targets come from the plugin's indexes, which follow your saved files and changes on disk. A Blade file, a route or a translation created outside the editor appears once the IDE reports the change (or after *Laravel: Refresh Index*).
 - **Cache keys** need the hub's tab files in `storage/openidea/hub` (the plugin writes them with `process:php`, or `process:docker`, when an editor is focused). Without them Ctrl+click on a cache key does nothing. The key must be a plain string (not concatenated), as the first argument.
 - **Class declarations** list usages only once the plugin has read the project in the background; until then, the click lists nothing. The list is matched by the class's short name, leaves out comments and `use` imports, skips the file you are in and reads at most 300 files. The IDE's popup can mix in results from its other usage providers (the `use` lines in the screenshot are among them).

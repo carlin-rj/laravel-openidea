@@ -2,6 +2,17 @@
 
 All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+- Lumen: projects that require `laravel/lumen-framework` are recognised, with *Lumen 10.0.4* in the status bar. Their routes are read from the code, without `artisan route:list`: `$router->get()` and the other verbs, `['as' => …, 'uses' => …]` arrays, nested `$router->group()` and the route files that `bootstrap/app.php` loads, wherever they are, with the namespace, prefix and name of the group around each `require`. Completion, Ctrl+click both ways, inlay hints, missing methods and Hub › Routes work on them.
+- `nwidart/laravel-modules`: the code of enabled modules (`modules_statuses.json`, or every module with a `module.json`) is read like the app's own, in both layouts (`Modules/Billing/Http/…` and `Modules/Billing/app/Http/…`) and in the folder `config/modules.php` sets. Routes, controllers, models, `billing::view` names, `config('billing.…')`, `billing::file.key` translations, migrations, jobs, mail, commands, policies, providers and tests appear in completion, navigation and the hub, and hub rows open module files. Changes to module files refresh the indexes.
+- String route actions: `'UserController@show'`, `['uses' => '…']`, `Route::namespace()`, `Route::group(['namespace' => …])`, `Route::controller()->group()`, `Route::fallback()` and `Route::resource('…', 'Controller')`. Ctrl+click on the class half opens the controller and on the method half the method, parent controllers included, and missing methods are reported on them.
+- Ctrl+click on a controller method lists the routes that point to it.
+- Ctrl+click on a method called on an object from the container opens the method: `app(Foo::class)->bar()`, `resolve(Foo::class)->bar()`, `App::make(Foo::class)->bar()`, `app()->make(Foo::class)->bar()` and `$foo = app(Foo::class); $foo->bar()`. Interfaces, traits, parent classes and classes in `vendor/` are followed.
+- Ctrl+click on a key in a config file lists every `config('…')` and `Config::…` that reads it or one of its child keys, in PHP and Blade, in the project's other PSR-4 folders and in the package that publishes the file.
+- Keys inside the elements of a list in a config or translation file, such as `id` in `'themes' => [['id' => 1]]`, are no longer offered as `themes.id`, which doesn't exist.
+- Large projects: indexing works in shorter slices and reads each route and model file once, so projects with thousands of files stay within the IDE's CPU budget. Hub sections fill in while the rest is read.
+
 ## 0.17.1
 
 - *Create <Controller>::<method>()* no longer adds a second `use … Request;` when the short name `Request` is already taken, as by `use Illuminate\Support\Facades\Request;`: the PHP file stopped compiling (*name is already in use*) and the controller could no longer load. The new methods now write `\Illuminate\Http\Request` in full in that case, and reuse an alias the file already has for it (`use Illuminate\Http\Request as HttpRequest;`).

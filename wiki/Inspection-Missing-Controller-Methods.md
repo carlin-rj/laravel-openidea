@@ -1,10 +1,10 @@
 # Missing controller methods
 
-Reports a route that points to a controller method that doesn't exist, in the route files: a `[Controller::class, 'method']` action, an invokable controller without `__invoke()`, and the actions of a `Route::resource()` or `Route::apiResource()` (following `only` and `except`) that the controller doesn't have. Alt+Enter writes the missing methods.
+Reports a route that points to a controller method that doesn't exist, in the route files: a `[Controller::class, 'method']` or `'Controller@method'` action, an invokable controller without `__invoke()`, and the actions of a `Route::resource()` or `Route::apiResource()` (following `only` and `except`) that the controller doesn't have. Alt+Enter writes the missing methods.
 
 ## How to use it
 
-The check runs by itself in the PHP files under `routes/`:
+The check runs by itself in the PHP files under `routes/`, in the route files of enabled [modules](Modules.md) and in the ones a [Lumen](Lumen.md) `bootstrap/app.php` loads:
 
 ```php
 Route::get('/gallery', [PhotoController::class, 'gallery']);          // Method PhotoController::gallery() not found

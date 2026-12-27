@@ -407,9 +407,15 @@ pub fn scan_text(path: &str, text: &str) -> Scan {
                         {
                             e += 1;
                         }
+                        let keep_body = matches!(name, "rules" | "run" | "subscribe" | "casts")
+                            || path.contains("/Http/Controllers/");
                         let body = if tokens.get(e).is_some_and(|t| t.kind == Kind::Open('{')) {
                             let end = matching(&tokens, e);
-                            let b = text[tokens[e].end..start_of(text, &tokens, end)].to_owned();
+                            let b = if keep_body {
+                                text[tokens[e].end..start_of(text, &tokens, end)].to_owned()
+                            } else {
+                                String::new()
+                            };
                             e = end;
                             b
                         } else {
@@ -548,9 +554,17 @@ pub fn role(s: &Symbol) -> &'static str {
         "Cast"
     } else if implements(&["Scope"]) || path.contains("/Scopes/") {
         "Scope"
-    } else if extends(&["Factory"]) || path.starts_with("database/factories/") {
+    } else if extends(&["Factory"])
+        || path.starts_with("database/factories/")
+        || path.contains("/Database/Factories/")
+        || path.contains("/Database/factories/")
+    {
         "Factory"
-    } else if extends(&["Seeder"]) || path.starts_with("database/seeders/") {
+    } else if extends(&["Seeder"])
+        || path.starts_with("database/seeders/")
+        || path.contains("/Database/Seeders/")
+        || path.contains("/Database/seeders/")
+    {
         "Seeder"
     } else if path.contains("/View/Components/")
         || extends(&["Component"]) && !path.contains("/Livewire/")
@@ -774,7 +788,14 @@ pub fn array_pairs(body: &str) -> Vec<(String, String)> {
 
 pub fn listen_property(project: &Project, root: &str) -> Vec<Listener> {
     let mut out = Vec::new();
-    for file in find(project, root, "app/Providers/**/*.php", 200) {
+    let mut files = find(project, root, "app/Providers/**/*.php", 200);
+    files.extend(crate::modules::find_in_enabled(
+        project,
+        root,
+        "Providers/**/*.php",
+        500,
+    ));
+    for file in files {
         let Ok(text) = crate::project::read_listed(project, &file) else {
             continue;
         };

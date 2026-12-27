@@ -1,4 +1,4 @@
-use crate::index::{RefKind, is_model, parse_class, parse_routes, relation_of};
+use crate::index::{RefKind, is_model, parse_class, relation_of};
 use crate::indexer::{imports, resolve};
 use crate::php::{self, Kind, Token, tokenize};
 use crate::refs::{self, Want};
@@ -20,7 +20,10 @@ pub fn view_file_key(view: &str) -> String {
 }
 
 pub fn action_key(controller: &str, method: &str) -> String {
-    format!("{KEY}action:{}@{method}", short(controller))
+    format!(
+        "{KEY}action:{}@{method}",
+        controller.trim_start_matches('\\')
+    )
 }
 
 pub fn event_key(fqn: &str) -> String {
@@ -47,6 +50,8 @@ pub struct Context {
     pub routes: Vec<RouteRef>,
     pub event_models: BTreeMap<String, Vec<String>>,
     pub cast_models: BTreeMap<String, Vec<String>>,
+    pub route_file: bool,
+    pub route_source: crate::index::routes::Source,
 }
 
 impl Context {
@@ -280,13 +285,17 @@ pub fn find(rel_path: &str, text: &str, ctx: &Context) -> Found {
     for (view, start, end) in &views {
         found.definitions.push((view_key(view), *start, *end));
     }
-    if rel_path.starts_with("routes/") {
-        for route in parse_routes(text) {
+    if ctx.route_file || crate::modules::is_route_file(&rel_path) {
+        for route in crate::index::parse_routes_in(text, &ctx.route_source) {
             if let Some((class, method)) = &route.action {
+                let name = match route.class_fqn.as_deref() {
+                    Some(fqn) if fqn.contains('\\') && !fqn.starts_with("App\\") => fqn,
+                    _ => short(class),
+                };
                 let (start, end) = route.uri.unwrap_or((route.start, route.end));
                 found
                     .definitions
-                    .push((action_key(class, method), start, end));
+                    .push((action_key(name, method), start, end));
             }
         }
         return found;
@@ -321,7 +330,10 @@ pub fn find(rel_path: &str, text: &str, ctx: &Context) -> Found {
         }
         return found;
     }
-    if !(rel_path.starts_with("app/") || rel_path.starts_with("database/")) {
+    if !(rel_path.starts_with("app/")
+        || rel_path.starts_with("database/")
+        || crate::modules::is_module_path(&rel_path))
+    {
         return found;
     }
     let Some(class) = parse_class(text) else {
@@ -425,16 +437,21 @@ pub fn find(rel_path: &str, text: &str, ctx: &Context) -> Found {
         if let Some(model) = request_model(&name).filter(|m| ctx.is_model(m)) {
             models.insert(model.to_owned());
         }
-    } else if in_dir("app/Http/Controllers/") {
+    } else if in_dir("app/Http/Controllers/") || crate::modules::is_controller(&rel_path) {
         if let Some(model) = stem(&name, "Controller").filter(|m| ctx.is_model(m)) {
             models.insert(model.to_owned());
         }
+        let owner = if in_dir("app/Http/Controllers/") || namespace.is_empty() {
+            name.clone()
+        } else {
+            format!("{namespace}\\{name}")
+        };
         for method in class.methods.iter().filter(|m| m.public) {
             if method.name.starts_with("__") {
                 continue;
             }
             found.markers.push((
-                action_key(&name, &method.name),
+                action_key(&owner, &method.name),
                 method.start,
                 method.start + method.name.len(),
             ));
@@ -496,7 +513,7 @@ pub fn zone_of(rel_path: &str) -> &'static str {
     let rel_path = rel_path.trim_start_matches('/');
     if rel_path.starts_with("tests/") {
         "tests"
-    } else if rel_path.starts_with("routes/") {
+    } else if crate::modules::is_route_file(rel_path) {
         "routes"
     } else if rel_path.starts_with("database/migrations/") {
         "migrations"
@@ -630,6 +647,8 @@ mod tests {
             cast_models: [("OrderStatus".to_owned(), vec!["Order".to_owned()])]
                 .into_iter()
                 .collect(),
+            route_file: false,
+            route_source: Default::default(),
         }
     }
 
@@ -754,6 +773,40 @@ mod tests {
             ]
         );
         assert_eq!(found.markers, found.definitions);
+    }
+
+    #[test]
+    fn module_controller_methods_and_routes_share_action_keys() {
+        let controller = "<?php\nnamespace Modules\\Billing\\Http\\Controllers;\n\nclass InvoiceController\n{\n    public function show() {}\n}\n";
+        let found = find(
+            "Modules/Billing/Http/Controllers/InvoiceController.php",
+            controller,
+            &Context::default(),
+        );
+        assert!(
+            keys(&found.markers, controller).iter().any(|(k, _)| {
+                k == "laravel-related#action:Modules\\Billing\\Http\\Controllers\\InvoiceController@show"
+            }),
+            "{:?}",
+            keys(&found.markers, controller)
+        );
+
+        let routes = "<?php\nRoute::post('invoices/show', 'InvoiceController@show');\n";
+        let ctx = Context {
+            route_source: crate::index::routes::Source {
+                namespace: "Modules\\Billing\\Http\\Controllers".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let found = find("Modules/Billing/Routes/api.php", routes, &ctx);
+        assert!(
+            keys(&found.definitions, routes).iter().any(|(k, _)| {
+                k == "laravel-related#action:Modules\\Billing\\Http\\Controllers\\InvoiceController@show"
+            }),
+            "{:?}",
+            keys(&found.definitions, routes)
+        );
     }
 
     #[test]

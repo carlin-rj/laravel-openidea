@@ -189,10 +189,7 @@ impl Laravel {
         let status = self
             .statuses
             .entry(root.to_owned())
-            .or_insert_with(|| {
-                crate::project::laravel_version(project)
-                    .map_or("Laravel".to_owned(), |v| format!("Laravel {v}"))
-            })
+            .or_insert_with(|| crate::project::framework_label(project))
             .clone();
         crate::upgrade::major(status.strip_prefix("Laravel ")?)
     }

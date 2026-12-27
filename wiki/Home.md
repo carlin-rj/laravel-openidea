@@ -53,6 +53,8 @@ New here? Start with [Installation](Installation.md), then open the [hub](Hub.md
 | [Pint, PHP CS Fixer and PHPStan configs](Tool-Configs.md) | `pint.json`, `.php-cs-fixer.php`, `phpstan.neon` (with NEON highlighting) |
 | [Front-end files](Frontend-Files.md) | Vite entries, Ziggy route names and translation keys in JS, TS, Vue and Svelte |
 | [Pest](Pest.md) | Datasets and groups |
+| [Laravel modules](Modules.md) | `nwidart/laravel-modules`: which modules are read, both layouts, names of views, config and translations |
+| [Lumen](Lumen.md) | Lumen projects and the routes loaded by `bootstrap/app.php` |
 | [Go to definition](Go-to-Definition.md) | Everything Ctrl+click opens |
 | [Inlay hints](Inlay-Hints.md) | Full route URIs and names under group prefixes, the routes of each controller method, and config values, translations and route URIs next to the string |
 | [Hover](Hover.md) | The route's URI and controller, the config value, the translation in each locale, and where each is defined |

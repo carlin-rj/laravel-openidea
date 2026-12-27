@@ -26,8 +26,9 @@ use crate::framework::Framework;
 pub use classes::{Class, parse_class};
 
 const SLOW_INDEX_MS: u128 = 2000;
+const HEAVY_INDEX: std::time::Duration = std::time::Duration::from_millis(150);
 pub use models::{is_model, plural, relation_of, table_for};
-pub use routes::parse as parse_routes;
+pub use routes::parse_in as parse_routes_in;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RefKind {
@@ -216,21 +217,35 @@ impl RefKind {
     pub fn affected_by(rel_path: &str) -> Vec<RefKind> {
         let p = rel_path.replace('\\', "/");
         let has = |prefixes: &[&str]| prefixes.iter().any(|x| p.starts_with(x));
+        let module = |dirs: &[&str]| crate::modules::holds(&p, dirs);
+        let statuses = crate::modules::changes_modules(&p);
         Self::ALL
             .into_iter()
             .filter(|kind| match kind {
-                Self::Config => has(&["config/"]),
-                k if k.config_prefix().is_some() => has(&["config/"]),
-                Self::Route | Self::RouteAction => has(&[
-                    "routes/",
-                    "bootstrap/app.php",
-                    "bootstrap/cache/",
-                    "app/Providers/",
-                    "resources/views/",
-                ]),
-                Self::View | Self::Section | Self::Stack => has(&["resources/views/"]),
+                Self::Config => has(&["config/"]) || statuses || module(&["config/"]),
+                k if k.config_prefix().is_some() => {
+                    has(&["config/"]) || statuses || module(&["config/"])
+                }
+                Self::Route | Self::RouteAction => {
+                    has(&[
+                        "routes/",
+                        "bootstrap/app.php",
+                        "bootstrap/cache/",
+                        "app/Providers/",
+                        "app/Http/routes",
+                        "resources/views/",
+                    ]) || statuses
+                        || module(&["routes/", "providers/"])
+                }
+                Self::View | Self::Section | Self::Stack => {
+                    has(&["resources/views/"]) || statuses || module(&["resources/views/"])
+                }
                 Self::Env => has(&[".env"]),
-                Self::Translation => has(&["lang/", "resources/lang/"]),
+                Self::Translation => {
+                    has(&["lang/", "resources/lang/"])
+                        || statuses
+                        || module(&["resources/lang/", "lang/"])
+                }
                 Self::Middleware => has(&[
                     "bootstrap/app.php",
                     "app/Http/Kernel.php",
@@ -238,12 +253,20 @@ impl RefKind {
                     "vendor/composer/installed.json",
                 ]),
                 Self::Rule => is_framework_manifest(&p),
-                Self::Ability | Self::RateLimiter => has(&["app/"]),
-                Self::Table | Self::Column => has(&["database/migrations/", "app/Models/"]),
-                Self::Model | Self::Relation | Self::Scope | Self::Pivot => {
-                    p.starts_with("app/") && p.contains("/Models/")
+                Self::Ability | Self::RateLimiter => {
+                    has(&["app/"]) || statuses || module(&["providers/", "policies/"])
                 }
-                Self::Controller => has(&["app/"]),
+                Self::Table | Self::Column => {
+                    has(&["database/migrations/", "app/Models/"])
+                        || statuses
+                        || module(&["database/migrations/", "models/", "entities/"])
+                }
+                Self::Model | Self::Relation | Self::Scope | Self::Pivot => {
+                    (p.starts_with("app/") && p.contains("/Models/"))
+                        || statuses
+                        || module(&["models/", "entities/"])
+                }
+                Self::Controller => has(&["app/"]) || module(&["http/controllers/"]) || statuses,
                 Self::Component => has(&["resources/views/components/", "app/View/Components/"]),
                 Self::Livewire => has(&[
                     "app/Livewire/",
@@ -256,7 +279,9 @@ impl RefKind {
                     has(&["app/", "docs/", "routes/", "config/"])
                 }
                 Self::Channel => has(&["routes/"]),
-                Self::Command => has(&["app/", "routes/console.php"]),
+                Self::Command => {
+                    has(&["app/", "routes/console.php"]) || statuses || module(&["console/"])
+                }
                 Self::Role | Self::Permission => has(&["database/", "app/"]),
                 Self::SocialiteDriver => has(&["config/"]),
                 Self::Directive => has(&["app/"]),
@@ -339,6 +364,60 @@ impl Cache {
         if let Some(entries) = self.built.get(&key) {
             return entries.clone();
         }
+        let _task = openidea_plugin::host::begin_task("Indexing the Laravel project", false);
+        if matches!(kind, RefKind::Route | RefKind::RouteAction) {
+            let started = Instant::now();
+            let (named, actions) = routes::index_all(project, root);
+            let took = started.elapsed().as_millis();
+            if took > SLOW_INDEX_MS {
+                crate::audit::warn(
+                    "index",
+                    format!("indexing routes took {took} ms ({} entries)", named.len()),
+                );
+            }
+            let named = Rc::new(named);
+            let actions = Rc::new(actions);
+            self.built
+                .insert((root.to_owned(), RefKind::Route), named.clone());
+            self.built
+                .insert((root.to_owned(), RefKind::RouteAction), actions.clone());
+            return match kind {
+                RefKind::Route => named,
+                _ => actions,
+            };
+        }
+        if matches!(
+            kind,
+            RefKind::Model | RefKind::Relation | RefKind::Scope | RefKind::Pivot
+        ) {
+            let started = Instant::now();
+            let (m, r, s, p) = models::index_all(project, root);
+            let took = started.elapsed().as_millis();
+            if took > SLOW_INDEX_MS {
+                crate::audit::warn(
+                    "index",
+                    format!("indexing models took {took} ms ({} entries)", m.len()),
+                );
+            }
+            let m = Rc::new(m);
+            let r = Rc::new(r);
+            let s = Rc::new(s);
+            let p = Rc::new(p);
+            self.built
+                .insert((root.to_owned(), RefKind::Model), m.clone());
+            self.built
+                .insert((root.to_owned(), RefKind::Relation), r.clone());
+            self.built
+                .insert((root.to_owned(), RefKind::Scope), s.clone());
+            self.built
+                .insert((root.to_owned(), RefKind::Pivot), p.clone());
+            return match kind {
+                RefKind::Model => m,
+                RefKind::Relation => r,
+                RefKind::Scope => s,
+                _ => p,
+            };
+        }
         let started = Instant::now();
         let entries = Rc::new(match kind.config_prefix() {
             Some(prefix) => {
@@ -388,13 +467,31 @@ impl Cache {
 
     pub fn warm_until(&mut self, project: &Project, root: &str, deadline: Instant) -> bool {
         self.load_framework(project, root);
+        let mut complete = true;
         for kind in RefKind::ALL {
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return false;
+            }
+            let heavy = matches!(
+                kind,
+                RefKind::Route
+                    | RefKind::RouteAction
+                    | RefKind::Model
+                    | RefKind::Relation
+                    | RefKind::Scope
+                    | RefKind::Pivot
+            );
+            if heavy
+                && remaining < HEAVY_INDEX
+                && !self.built.contains_key(&(root.to_owned(), kind))
+            {
+                complete = false;
+                continue;
             }
             self.get(kind, project, root);
         }
-        true
+        complete
     }
 
     pub fn invalidate(&mut self, root: &str, path: &str) -> bool {
@@ -444,8 +541,7 @@ fn derived(config: &[Entry], prefix: &str) -> Vec<Entry> {
 fn build(kind: RefKind, project: &Project, root: &str, locale: &str) -> Vec<Entry> {
     match kind {
         RefKind::Config => config::index(project, root),
-        RefKind::Route => routes::index(project, root),
-        RefKind::RouteAction => routes::actions(project, root),
+        RefKind::Route | RefKind::RouteAction => Vec::new(),
         RefKind::View => views::index(project, root),
         RefKind::Env => env::index(project, root),
         RefKind::Translation => lang::index(project, root, locale),
@@ -453,9 +549,7 @@ fn build(kind: RefKind, project: &Project, root: &str, locale: &str) -> Vec<Entr
         RefKind::RateLimiter => auth::rate_limiters(project, root),
         RefKind::Table => database::tables(project, root),
         RefKind::Column => database::columns(project, root),
-        RefKind::Model => models::models(project, root),
-        RefKind::Relation => models::relations(project, root),
-        RefKind::Scope => models::scopes(project, root),
+        RefKind::Model | RefKind::Relation | RefKind::Scope | RefKind::Pivot => Vec::new(),
         RefKind::Controller => classes::controller_methods(project, root),
         RefKind::Component => blade::components(project, root),
         RefKind::Livewire => blade::livewire(project, root),
@@ -470,7 +564,6 @@ fn build(kind: RefKind, project: &Project, root: &str, locale: &str) -> Vec<Entr
         RefKind::Role => packages::roles(project, root),
         RefKind::Permission => packages::permissions(project, root),
         RefKind::Directive => blade::custom_directives(project, root),
-        RefKind::Pivot => models::pivots(project, root),
         _ => Vec::new(),
     }
 }
@@ -478,6 +571,7 @@ fn build(kind: RefKind, project: &Project, root: &str, locale: &str) -> Vec<Entr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openidea_plugin::mock::MockHost;
 
     #[test]
     fn only_model_files_invalidate_models_and_relations() {
@@ -494,5 +588,17 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn building_an_index_holds_a_background_task() {
+        let host = MockHost::install();
+        host.add_file("routes/web.php", "<?php\nRoute::get('/a')->name('a');\n");
+        let project = openidea_plugin::host::projects().unwrap().remove(0);
+        let mut cache = Cache::default();
+        assert_eq!(cache.get(RefKind::Route, &project, "/project").len(), 1);
+        assert_eq!(host.tasks().len(), 1);
+        cache.get(RefKind::Route, &project, "/project");
+        assert_eq!(host.tasks().len(), 1);
     }
 }
