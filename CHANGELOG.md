@@ -2,6 +2,11 @@
 
 All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/).
 
+## 0.18.1
+
+- Security, MCP server: `query_to_sql` needs *full* access. It evaluates the expression as PHP, and an expression that built a function name from parts got past its checks, so an agent with *write* access could run any PHP function.
+- Security, MCP server: `get_config` masks everything under a secret key. `services.tokens.primary` and `services.tokens.0` returned the value that reading `services.tokens` masks.
+
 ## 0.18.0
 
 - Lumen: projects that require `laravel/lumen-framework` are recognised, with *Lumen 10.0.4* in the status bar. Their routes are read from the code, without `artisan route:list`: `$router->get()` and the other verbs, `['as' => …, 'uses' => …]` arrays, nested `$router->group()` and the route files that `bootstrap/app.php` loads, wherever they are, with the namespace, prefix and name of the group around each `require`. Completion, Ctrl+click both ways, inlay hints, missing methods and Hub › Routes work on them.

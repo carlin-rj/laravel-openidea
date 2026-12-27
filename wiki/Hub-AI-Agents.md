@@ -56,8 +56,8 @@ The tool list on the page:
 | `hub_sections` | read | Where things are in the hub |
 | `format_code` | write | Pint or PHP CS Fixer on files |
 | `run_tests` | write | Pest or PHPUnit |
-| `query_to_sql` | write | The SQL a query runs, captured without running it |
 | `audit_recorder` | write | Turn Live Audit on or off |
+| `query_to_sql` | full | The SQL a query runs, captured without running it |
 | `run_tinker` | full | Run any PHP in the booted app |
 
 ### Laravel Boost

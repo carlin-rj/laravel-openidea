@@ -87,8 +87,8 @@ impl Drop for Server {
     }
 }
 
-fn project() -> PathBuf {
-    let base = std::env::temp_dir().join(format!("openidea-mcp-{}", std::process::id()));
+fn project(name: &str) -> PathBuf {
+    let base = std::env::temp_dir().join(format!("openidea-mcp-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("storage/openidea")).unwrap();
     std::fs::write(base.join("artisan"), "").unwrap();
@@ -111,7 +111,7 @@ fn access_levels_decide_what_agents_get() {
         eprintln!("php is not installed; skipping");
         return;
     }
-    let base = project();
+    let base = project("levels");
     let mut server = Server::start(&base).unwrap();
     server.call("initialize", json!({ "protocolVersion": "2025-06-18" }));
 
@@ -139,10 +139,15 @@ fn access_levels_decide_what_agents_get() {
     let (write, notified) = server.tools();
     assert!(notified);
     assert!(
-        write.contains(&"format_code".to_owned()) && write.contains(&"query_to_sql".to_owned())
+        write.contains(&"format_code".to_owned()) && !write.contains(&"query_to_sql".to_owned())
     );
     assert!(!write.contains(&"run_tinker".to_owned()));
 
+    let computed = json!({ "code": "Post::where('id', ('str' . 'rev')('x'))" });
+    let (text, error) = server.tool("query_to_sql", computed);
+    assert!(error && text.contains("needs full access"), "{text}");
+
+    set_level(&base, "full");
     for code in [
         "Post::query()->pluck('id')->map('system')",
         "Post::query()->getConnection()->getPdo()->exec('drop table posts')",
@@ -155,6 +160,7 @@ fn access_levels_decide_what_agents_get() {
         let (text, error) = server.tool("query_to_sql", json!({ "code": code }));
         assert!(error && text.contains("isn't allowed"), "{code}: {text}");
     }
+    set_level(&base, "write");
     let (text, error) = server.tool(
         "format_code",
         json!({ "paths": ["storage/openidea/mcp.php"] }),
@@ -166,9 +172,70 @@ fn access_levels_decide_what_agents_get() {
     set_level(&base, "full");
     let (full, notified) = server.tools();
     assert!(notified && full.contains(&"run_tinker".to_owned()));
+    assert!(full.contains(&"query_to_sql".to_owned()));
 
     set_level(&base, "root");
     assert_eq!(server.tools().0, read);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+const FAKE_APP: &str = r#"<?php
+return new class {
+    public function make($name) { return $this; }
+    public function bootstrap() {}
+};
+"#;
+
+const FAKE_CONFIG: &str = r#"<?php
+function config($key) {
+    $value = [
+        'services' => [
+            'tokens' => ['primary' => 'dummy-a', 'nested' => ['deep' => 'dummy-b'], 'list' => ['dummy-c']],
+            'secrets' => ['dummy-d'],
+            'mail' => ['region' => 'eu-west', 'key' => 'dummy-e'],
+        ],
+        'tokens' => ['primary' => 'dummy-f'],
+    ];
+    foreach (explode('.', $key) as $part) {
+        $value = $value[$part] ?? null;
+    }
+    return $value;
+}
+"#;
+
+#[test]
+fn config_under_a_secret_key_is_masked() {
+    if Command::new("php").arg("-v").output().is_err() {
+        eprintln!("php is not installed; skipping");
+        return;
+    }
+    let base = project("config");
+    std::fs::create_dir_all(base.join("vendor")).unwrap();
+    std::fs::create_dir_all(base.join("bootstrap")).unwrap();
+    std::fs::write(base.join("vendor/autoload.php"), FAKE_CONFIG).unwrap();
+    std::fs::write(base.join("bootstrap/app.php"), FAKE_APP).unwrap();
+    let mut server = Server::start(&base).unwrap();
+    server.call("initialize", json!({ "protocolVersion": "2025-06-18" }));
+    for key in [
+        "services",
+        "services.tokens",
+        "services.tokens.primary",
+        "services.tokens.nested.deep",
+        "services.tokens.list.0",
+        "services.secrets.0",
+        "services.mail.key",
+        "tokens",
+        "tokens.primary",
+    ] {
+        let (text, error) = server.tool("get_config", json!({ "key": key }));
+        assert!(
+            !error && text.contains("•••") && !text.contains("dummy"),
+            "{key}: {text}"
+        );
+    }
+    let (text, error) = server.tool("get_config", json!({ "key": "services.mail.region" }));
+    assert!(!error && text.contains("eu-west"), "{text}");
     drop(server);
     let _ = std::fs::remove_dir_all(&base);
 }

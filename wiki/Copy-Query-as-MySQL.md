@@ -113,7 +113,7 @@ The models come from the [model index](Model-Members.md) (classes under `app/Mod
 
 Every `or…` variant (`orWhereIn`, `orWhereNull`…) joins its condition with `OR`.
 
-The same translator powers the reverse side of the hub's [SQL to Laravel](Hub-SQL-to-Laravel.md) section (the swap button), and the MCP tool `query_to_sql` at the `write` level uses Laravel itself (`DB::pretend()`) instead.
+The same translator powers the reverse side of the hub's [SQL to Laravel](Hub-SQL-to-Laravel.md) section (the swap button), and the MCP tool `query_to_sql` at the `full` level uses Laravel itself (`DB::pretend()`) instead.
 
 ## Settings and permissions
 

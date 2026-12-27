@@ -28,8 +28,8 @@ The `mcpAccess` setting has three levels; `read` is the default, and any other v
 | Level | Adds |
 | --- | --- |
 | `read` | The inspection tools, `run_phpstan` and read-only Artisan commands |
-| `write` | Generators (`make:*`), `migrate`, `db:seed`, cache commands, `format_code`, `run_tests`, `query_to_sql`, `audit_recorder` |
-| `full` | `run_tinker` and every other Artisan command |
+| `write` | Generators (`make:*`), `migrate`, `db:seed`, cache commands, `format_code`, `run_tests`, `audit_recorder` |
+| `full` | `run_tinker`, `query_to_sql` and every other Artisan command |
 
 The level is stored in `storage/openidea/mcp-access.json` as `{"level":"read"}` and read again on every call, so a change applies to the next call without restarting the agent.
 
@@ -73,16 +73,16 @@ Full access runs any PHP inside your app, like Tinker, so it can't be fenced in.
 | --- | --- | --- |
 | `format_code` | `paths` (required), `dry_run`, `tool` (`pint` or `php-cs-fixer`) | Runs `vendor/bin/pint` (with `--test` for a dry run) or `vendor/bin/php-cs-fixer fix` (with `--dry-run --diff`), whichever is installed, Pint first; returns its output |
 | `run_tests` | `filter`, `path` | Runs `vendor/bin/pest` or else `vendor/bin/phpunit` with `--colors=never` for up to 600 seconds. Tests can write to the testing database |
-| `query_to_sql` | `code` | The SQL an Eloquent or query builder expression runs, with bindings filled in, captured with `DB::pretend()` and model events off, so nothing runs |
 | `audit_recorder` | `state`: `on`, `off` or `status` | Turns the Live Audit recorder on or off, or reports it, through the plugin's own installer in `storage/openidea` |
-
-`query_to_sql` only accepts one expression on models or `DB` with literal values: variables (other than an arrow function's parameters), function calls (other than `now()` and `today()`), strings that name something callable and methods such as `getPdo`, `macro`, `extend`, `make`, `app`, `call` or `dispatch` are refused. Class names resolve as given, then under `App\Models\`, then under `App\`, and must be Eloquent models.
 
 ### Full
 
 | Tool | Arguments | Returns |
 | --- | --- | --- |
 | `run_tinker` | `code` | Runs PHP in the booted app through PsySH (or `eval` without it): the result (as an array when it has `toArray()`), its type, echo output, the error if any and the SQL queries it ran |
+| `query_to_sql` | `code` | The SQL an Eloquent or query builder expression runs, with bindings filled in, captured with `DB::pretend()` and model events off, so nothing runs |
+
+`query_to_sql` only accepts one expression on models or `DB` with literal values: variables (other than an arrow function's parameters), function calls (other than `now()` and `today()`), strings that name something callable and methods such as `getPdo`, `macro`, `extend`, `make`, `app`, `call` or `dispatch` are refused. Class names resolve as given, then under `App\Models\`, then under `App\`, and must be Eloquent models. These checks catch mistakes; they are not a sandbox, because PHP can build a function name at run time. That is why the tool needs `full` access.
 
 ### Artisan commands per level
 
@@ -98,7 +98,7 @@ Commands that keep running or need a terminal are refused at every level with a 
 
 ## Masking
 
-- `get_config` replaces the value of any key whose name matches `pass`, `password`, `secret`, `token`, `api_key` / `api-key` / `apikey`, `authorization`, `cookie`, `credential`, `private`, `signature`, `dsn` or ends in `key` (`app.key`, `stripe_key`) with `•••`, at any depth, unless the value is empty. Asking for such a key directly (`app.key`) is masked too. A URL with credentials keeps everything but the password: `mysql://user:•••@host/db`. Objects show as `{ClassName}`, closures as `{Closure}`, and nesting deeper than 6 levels as `[…]`.
+- `get_config` replaces the value of any key whose name matches `pass`, `password`, `secret`, `token`, `api_key` / `api-key` / `apikey`, `authorization`, `cookie`, `credential`, `private`, `signature`, `dsn` or ends in `key` (`app.key`, `stripe_key`) with `•••`, at any depth, unless the value is empty. Asking for such a key directly (`app.key`), or for anything under one (`services.tokens.primary`, `services.tokens.0`), is masked too. The file name counts as a key, so a whole `config/tokens.php` or `config/passport.php` is masked. A URL with credentials keeps everything but the password: `mysql://user:•••@host/db`. Objects show as `{ClassName}`, closures as `{Closure}`, and nesting deeper than 6 levels as `[…]`.
 - `check_env_keys` reads only the names of the keys.
 - `audit_recent` returns what the Live Audit recorder wrote, which is masked when recorded: secret-like keys, personal data keys (email, phone, document, address, birth date, CPF, passport and similar) and a model's hidden attributes become `•••`, and tokens in HTTP client URLs are hidden. Setting `OPENIDEA_AUDIT_SHOW_PII=true` in the app's environment shows the personal data keys. See [Live Audit](Hub-Live-Audit.md).
 - `read_logs`, `run_artisan`, `run_tinker`, `run_tests` and `database_schema` return what Laravel returns; they are not masked.

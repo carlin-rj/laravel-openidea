@@ -472,7 +472,8 @@ $tool('list_artisan_commands', 'read', 'Artisan commands with description and us
 $tool('get_config', 'read', 'Configuration values for a key or a whole file (for example "database.connections.mysql" or "queue"). Secrets are masked.', ['key' => $str('Config key or file name')], function (array $a) use ($boot, $mask) {
     $boot();
     $key = (string) ($a['key'] ?? 'app');
-    return ['key' => $key, 'value' => $mask(config($key), str_contains($key, '.') ? substr($key, strrpos($key, '.') + 1) : null)];
+    $secret = array_filter(explode('.', $key), static fn (string $part): bool => preg_match(OPENIDEA_SECRET, $part) === 1);
+    return ['key' => $key, 'value' => $mask(config($key), $secret === [] ? null : reset($secret))];
 });
 
 $tool('database_schema', 'read', 'Database tables, or the columns, indexes and foreign keys of one table, from the live connection.', ['table' => $str('Table name; leave empty to list tables'), 'connection' => $str('Connection name')], function (array $a) use ($boot) {
@@ -930,7 +931,7 @@ $tool('run_tests', 'write', 'Runs the tests, or the ones matching a filter or pa
     return $run($argv, 600);
 });
 
-$tool('query_to_sql', 'write', 'Shows the SQL an Eloquent or query builder expression runs, with the bindings filled in, without running it: queries are captured with DB::pretend() and model events are off. Takes one expression on models or DB with literal values, for example Post::where(\'published\', true)->with(\'author\')->latest()->get().', ['code' => $str('One Eloquent or DB query builder expression')], function (array $a) use ($boot) {
+$tool('query_to_sql', 'full', 'Shows the SQL an Eloquent or query builder expression runs, with the bindings filled in, without running it: queries are captured with DB::pretend() and model events are off. Takes one expression on models or DB with literal values, for example Post::where(\'published\', true)->with(\'author\')->latest()->get().', ['code' => $str('One Eloquent or DB query builder expression')], function (array $a) use ($boot) {
     $code = rtrim(trim((string) ($a['code'] ?? '')), "; \n\t");
     if ($code === '') {
         throw new InvalidArgumentException('Give a query expression');
