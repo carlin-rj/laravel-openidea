@@ -928,6 +928,87 @@ fn defined_keys(rel_path: &str, text: &str, source: &Source) -> Option<(RefKind,
     Some((RefKind::Translation, keys))
 }
 
+#[derive(Serialize, Deserialize)]
+struct RouteTestRef {
+    method: String,
+    uri: String,
+    name: String,
+    action: String,
+}
+
+impl FileActions for Laravel {
+    fn file_actions(&mut self, doc: &Document, selection: Range) -> Vec<FileAction> {
+        let Some((project, root)) = self.laravel_project(&doc.path) else {
+            return Vec::new();
+        };
+        let Some(cursor) = offset(&doc.text, selection.start) else {
+            return Vec::new();
+        };
+        if let Some(action) = self.create_action(&project, &root, doc, cursor) {
+            return vec![action];
+        }
+        self.method_routes(&project, &root, &doc.path, &doc.text, cursor)
+            .into_iter()
+            .map(|r| FileAction {
+                title: r.title(),
+                kind: Some("refactor".into()),
+                data: serde_json::to_string(&RouteTestRef {
+                    method: r.method,
+                    uri: r.uri,
+                    name: r.name,
+                    action: r.action,
+                })
+                .ok(),
+                ..FileAction::default()
+            })
+            .collect()
+    }
+
+    fn resolve_file_action(
+        &mut self,
+        doc: &Document,
+        action: FileAction,
+    ) -> Result<FileAction, Error> {
+        if let Some(target) = action
+            .data
+            .as_deref()
+            .and_then(|d| serde_json::from_str::<crate::missing::CreateRef>(d).ok())
+        {
+            let (project, root) = self
+                .laravel_project(&doc.path)
+                .ok_or_else(|| Error::Invalid("this file is not in a Laravel project".into()))?;
+            return self.resolve_create(&project, &root, target, action);
+        }
+        let Some(r) = action
+            .data
+            .as_deref()
+            .and_then(|d| serde_json::from_str::<RouteTestRef>(d).ok())
+        else {
+            return Ok(action);
+        };
+        let (project, root) = self
+            .laravel_project(&doc.path)
+            .ok_or_else(|| Error::Invalid("this file is not in a Laravel project".into()))?;
+        let file = crate::routetools::test_path(&r.action, &r.method, &r.uri);
+        let operations = if project.read_file(&file).is_ok() {
+            Vec::new()
+        } else {
+            let test = self.route_test(&project, &root, &r.method, &r.uri, &r.name, &r.action);
+            vec![FileOperation::Create {
+                path: test.file,
+                text: test.content,
+                overwrite: false,
+            }]
+        };
+        Ok(FileAction {
+            operations,
+            open: Some(file),
+            data: None,
+            ..action
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1037,86 +1118,5 @@ mod tests {
         let text = serde_json::to_string(&p).unwrap();
         assert!(text.contains("\"op\":\"rename\""), "{text}");
         assert_eq!(serde_json::from_str::<Pending>(&text).unwrap(), p);
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct RouteTestRef {
-    method: String,
-    uri: String,
-    name: String,
-    action: String,
-}
-
-impl FileActions for Laravel {
-    fn file_actions(&mut self, doc: &Document, selection: Range) -> Vec<FileAction> {
-        let Some((project, root)) = self.laravel_project(&doc.path) else {
-            return Vec::new();
-        };
-        let Some(cursor) = offset(&doc.text, selection.start) else {
-            return Vec::new();
-        };
-        if let Some(action) = self.create_action(&project, &root, doc, cursor) {
-            return vec![action];
-        }
-        self.method_routes(&project, &root, &doc.path, &doc.text, cursor)
-            .into_iter()
-            .map(|r| FileAction {
-                title: r.title(),
-                kind: Some("refactor".into()),
-                data: serde_json::to_string(&RouteTestRef {
-                    method: r.method,
-                    uri: r.uri,
-                    name: r.name,
-                    action: r.action,
-                })
-                .ok(),
-                ..FileAction::default()
-            })
-            .collect()
-    }
-
-    fn resolve_file_action(
-        &mut self,
-        doc: &Document,
-        action: FileAction,
-    ) -> Result<FileAction, Error> {
-        if let Some(target) = action
-            .data
-            .as_deref()
-            .and_then(|d| serde_json::from_str::<crate::missing::CreateRef>(d).ok())
-        {
-            let (project, root) = self
-                .laravel_project(&doc.path)
-                .ok_or_else(|| Error::Invalid("this file is not in a Laravel project".into()))?;
-            return self.resolve_create(&project, &root, target, action);
-        }
-        let Some(r) = action
-            .data
-            .as_deref()
-            .and_then(|d| serde_json::from_str::<RouteTestRef>(d).ok())
-        else {
-            return Ok(action);
-        };
-        let (project, root) = self
-            .laravel_project(&doc.path)
-            .ok_or_else(|| Error::Invalid("this file is not in a Laravel project".into()))?;
-        let file = crate::routetools::test_path(&r.action, &r.method, &r.uri);
-        let operations = if project.read_file(&file).is_ok() {
-            Vec::new()
-        } else {
-            let test = self.route_test(&project, &root, &r.method, &r.uri, &r.name, &r.action);
-            vec![FileOperation::Create {
-                path: test.file,
-                text: test.content,
-                overwrite: false,
-            }]
-        };
-        Ok(FileAction {
-            operations,
-            open: Some(file),
-            data: None,
-            ..action
-        })
     }
 }
