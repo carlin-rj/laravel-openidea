@@ -2,7 +2,7 @@
 
 All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/).
 
-## Unreleased
+## 0.18.0
 
 - Lumen: projects that require `laravel/lumen-framework` are recognised, with *Lumen 10.0.4* in the status bar. Their routes are read from the code, without `artisan route:list`: `$router->get()` and the other verbs, `['as' => …, 'uses' => …]` arrays, nested `$router->group()` and the route files that `bootstrap/app.php` loads, wherever they are, with the namespace, prefix and name of the group around each `require`. Completion, Ctrl+click both ways, inlay hints, missing methods and Hub › Routes work on them.
 - `nwidart/laravel-modules`: the code of enabled modules (`modules_statuses.json`, or every module with a `module.json`) is read like the app's own, in both layouts (`Modules/Billing/Http/…` and `Modules/Billing/app/Http/…`) and in the folder `config/modules.php` sets. Routes, controllers, models, `billing::view` names, `config('billing.…')`, `billing::file.key` translations, migrations, jobs, mail, commands, policies, providers and tests appear in completion, navigation and the hub, and hub rows open module files. Changes to module files refresh the indexes.

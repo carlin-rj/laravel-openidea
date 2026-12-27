@@ -1,6 +1,6 @@
 [package]
 name = "openidea-plugin-laravel-openidea"
-version = "0.17.1"
+version = "0.18.0"
 edition = "2024"
 description = "Laravel OpenIDEA: the Laravel toolkit for the OpenIDEA IDE, as a WebAssembly plugin"
 license = "MIT"

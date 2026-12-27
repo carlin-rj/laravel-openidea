@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "openidea-plugin-laravel-openidea"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "openidea-plugin",
  "serde",
