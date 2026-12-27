@@ -364,6 +364,7 @@ impl Cache {
         if let Some(entries) = self.built.get(&key) {
             return entries.clone();
         }
+        let _task = openidea_plugin::host::begin_task("Indexing the Laravel project", false);
         if matches!(kind, RefKind::Route | RefKind::RouteAction) {
             let started = Instant::now();
             let (named, actions) = routes::index_all(project, root);
@@ -570,6 +571,7 @@ fn build(kind: RefKind, project: &Project, root: &str, locale: &str) -> Vec<Entr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openidea_plugin::mock::MockHost;
 
     #[test]
     fn only_model_files_invalidate_models_and_relations() {
@@ -586,5 +588,17 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn building_an_index_holds_a_background_task() {
+        let host = MockHost::install();
+        host.add_file("routes/web.php", "<?php\nRoute::get('/a')->name('a');\n");
+        let project = openidea_plugin::host::projects().unwrap().remove(0);
+        let mut cache = Cache::default();
+        assert_eq!(cache.get(RefKind::Route, &project, "/project").len(), 1);
+        assert_eq!(host.tasks().len(), 1);
+        cache.get(RefKind::Route, &project, "/project");
+        assert_eq!(host.tasks().len(), 1);
     }
 }

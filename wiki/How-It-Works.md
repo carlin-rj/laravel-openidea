@@ -68,7 +68,7 @@ The plugin spreads its work to stay inside these limits:
 
 | When | What runs | Budget |
 | --- | --- | --- |
-| First contact with a project (any feature, a file opened, the hub) | Read the framework and start the indexes, as the background task *Indexing the Laravel project* | About 250 ms |
+| First contact with a project (any feature, a file opened, the hub) | Read the framework and start the indexes, as the background task *Indexing the Laravel project* | About 250 ms; an index that has started is finished first |
 | A file opened or an editor focused, while anything is still missing | Continue the indexes, then the project files | Slices of about 250 ms, then 120 ms of file reading |
 | After each batch of events | Rebuild what the changes invalidated, then publish diagnostics | About 250 ms for the whole batch |
 | Gutter markers of an open file | Read a few more project files | 15 ms |
