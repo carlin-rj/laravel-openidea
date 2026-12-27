@@ -38,7 +38,7 @@ The method badge is green for GET (and HEAD), blue for POST, orange for PUT and 
 | **Cache routes** | `route:cache` | Output |
 | **Clear route cache** | `route:clear` | Output |
 
-`route:list` shows what Laravel itself registered, including package routes; the table shows what the plugin reads from your files.
+The table includes the routes of enabled [modules](Modules.md) and of [Lumen](Lumen.md) apps. `route:list`, which Lumen doesn't have, shows what Laravel itself registered, including package routes; the table shows what the plugin reads from your files.
 
 ### Request and Test
 

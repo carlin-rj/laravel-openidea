@@ -50,6 +50,7 @@ The release build is small and fast: `opt-level = "s"`, `lto = true`, `strip = t
 | `src/php.rs` | PHP and Blade tokenizer and the call context of each string |
 | `src/refs.rs` | Which helper, facade or directive points to which index |
 | `src/index/` | Cached indexes: config, env, routes, views, translations, models, migrations, Blade, OpenAPI, packages… |
+| `src/modules.rs`, `src/routefiles.rs` | Enabled `nwidart/laravel-modules` modules and their folders; which route files are read, with the namespace and prefix they are loaded in |
 | `src/framework.rs` | What the installed `laravel/framework` has |
 | `src/hierarchy.rs` | Trait, interface and base class completion |
 | `src/indexer.rs`, `src/usages.rs`, `src/projectfiles.rs` | The document indexer and the project file store behind gutter usages |

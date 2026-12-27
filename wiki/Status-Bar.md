@@ -9,7 +9,7 @@ Each OpenIDEA window with a Laravel project shows that project's Laravel version
 
 - **Read it:** the item shows `Laravel 13.40.0`, the version of `laravel/framework` your project has installed.
 - **Hover it:** the tooltip reads "Laravel OpenIdea — click to refresh the index".
-- **Click it:** runs [Laravel: Refresh Index](Commands.md#laravel-refresh-index), which rebuilds the project's indexes. It stops waiting after about **3.5 seconds** and lets the rest finish in the background, so the IDE never hangs on a large project.
+- **Click it:** runs [Laravel: Refresh Index](Commands.md#laravel-refresh-index), which rebuilds the project's indexes. It stops waiting after about **1.2 seconds** and lets the rest finish in the background, so the IDE never hangs on a large project.
 
 ## What you see
 
@@ -17,7 +17,8 @@ Each OpenIDEA window with a Laravel project shows that project's Laravel version
 | --- | --- |
 | `Laravel 13.40.0` | `composer.lock` lists `laravel/framework`; its `version` is shown without the leading `v` |
 | `Laravel` | The project is a Laravel project but `composer.lock` is missing or doesn't list `laravel/framework` (before `composer install`, for example) |
-| No item | The window's project is not a Laravel project (no `artisan` file, or a `composer.json` without `laravel/framework` or `laravel/laravel`) |
+| `Lumen 10.0.4` | A [Lumen](Lumen.md) project; the version of `laravel/lumen-framework` in `composer.lock` |
+| No item | The window's project is not a Laravel project (no `artisan` file, or a `composer.json` without `laravel/framework`, `laravel/laravel` or `laravel/lumen-framework`) |
 
 ## Details
 

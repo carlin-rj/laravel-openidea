@@ -30,7 +30,7 @@ Renaming `index` to `list` writes `->name('users.list')` and `route('admin.users
 | Config key | The array keys of `config/**/*.php` (nested keys included) | `config()`, `Config::get()` and the other calls that take a config key |
 | Translation key | The array keys of `lang/<locale>/*.php` and `resources/lang/<locale>/*.php`, in every locale | `__()`, `trans()`, `trans_choice()`, `@lang` and the other calls that take a translation key |
 
-Usages are read in the same files as [Gutter usages](Gutter-Usages.md#what-counts-as-a-usage): `.php` files under `app/`, `database/`, `routes/`, `tests/`, `config/` and `resources/views/` (Blade included), plus `bootstrap/app.php` and `bootstrap/providers.php`.
+Usages are read in the same files as [Gutter usages](Gutter-Usages.md#what-counts-as-a-usage): `.php` files under `app/`, `database/`, `routes/`, `tests/`, `config/` and `resources/views/` (Blade included), plus `bootstrap/app.php`, `bootstrap/providers.php` and the files of enabled [modules](Modules.md).
 
 ## Details
 

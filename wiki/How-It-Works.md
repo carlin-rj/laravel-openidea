@@ -68,12 +68,12 @@ The plugin spreads its work to stay inside these limits:
 
 | When | What runs | Budget |
 | --- | --- | --- |
-| First contact with a project (any feature, a file opened, the hub) | Read the framework and build every index, as the background task *Indexing the Laravel project* | Up to 30 seconds |
-| A file opened or an editor focused, while anything is still missing | Continue the indexes, then the project files | Slices of about 1.5 seconds, then 250 ms of file reading |
-| After each batch of events | Rebuild what the changes invalidated, then publish diagnostics | About 1.5 seconds for the whole batch |
-| Gutter markers of an open file | Read a few more project files | 60 ms |
-| A hub section built from code | Finish reading the project files | 2.5 seconds |
-| *Laravel: Refresh Index* | Rebuild everything, then reread the project files | 3.5 seconds in total, the rest in the background |
+| First contact with a project (any feature, a file opened, the hub) | Read the framework and start the indexes, as the background task *Indexing the Laravel project* | About 250 ms |
+| A file opened or an editor focused, while anything is still missing | Continue the indexes, then the project files | Slices of about 250 ms, then 120 ms of file reading |
+| After each batch of events | Rebuild what the changes invalidated, then publish diagnostics | About 250 ms for the whole batch |
+| Gutter markers of an open file | Read a few more project files | 15 ms |
+| A hub section built from code | Read more project files; the section is sent again until all are read | 350 ms each time |
+| *Laravel: Refresh Index* | Rebuild everything, then reread the project files | 1.2 seconds in total, the rest in the background |
 
 Since 0.15.0 a large project, or a second Laravel window, no longer restarts the plugin: the first indexing runs as a background task, which OpenIDEA lets run past the five-second limit, and later refreshes run in slices. Reading the framework takes about 2 seconds on a large project (it used to take about 4).
 

@@ -13,7 +13,7 @@ Laravel OpenIDEA is an OpenIDEA plugin: a sandboxed WebAssembly component with a
 | A Laravel project | Laravel 6 to 13 tested | Completion and inspections follow the Laravel version installed in `vendor/laravel/framework`. The runtime features (hub runs, Tinker, Live Audit, MCP) are tested on Laravel 10 and newer. |
 | PHP or Docker Compose | Any PHP your app runs on | Only for the runtime features: Artisan, Tinker, Live Audit, the Cache browser, the MCP server, tools on save, Extract Form Request. Completion, navigation and inspections need neither. |
 
-A project counts as a Laravel project when its root has an `artisan` file **and** its `composer.json` mentions `laravel/framework` or `laravel/laravel`. Anything else is ignored: no indexing, no status bar item, no hub data.
+A project counts as a Laravel project when its root has an `artisan` file **and** its `composer.json` mentions `laravel/framework`, `laravel/laravel` or `laravel/lumen-framework` (see [Lumen](Lumen.md)). Anything else is ignored: no indexing, no status bar item, no hub data.
 
 Without `vendor/` (before `composer install`) the plugin still works, but falls back to its built-in lists of validation rules, Blade directives, casts, middleware aliases and builder methods instead of reading the installed framework.
 

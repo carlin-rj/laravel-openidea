@@ -76,6 +76,7 @@ Never commit output from a private project: test fixtures must be made up.
 | `src/php.rs` | PHP and Blade tokenizer and the call context of each string |
 | `src/refs.rs` | Which helper, facade or directive points to which index |
 | `src/index/` | Cached indexes: config, env, routes, views, translations, models, migrations, Blade, OpenAPI, packages… |
+| `src/modules.rs`, `src/routefiles.rs` | Enabled modules and their folders; which route files are read and in which group |
 | `src/hierarchy.rs` | Trait, interface and base class completion |
 | `src/modeldoc.rs` | *Generate @property PHPDoc* |
 | `src/resources.rs` | Reads classes, attributes and calls of the app (listeners, observers, bindings…) |
