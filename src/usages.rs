@@ -11,6 +11,92 @@ pub const GLOBS: [&str; 8] = [
     "bootstrap/providers.php",
 ];
 
+const STANDARD_ROOTS: [&str; 6] = [
+    "app/",
+    "database/",
+    "routes/",
+    "tests/",
+    "config/",
+    "resources/views/",
+];
+
+pub fn source_root(rel_path: &str) -> bool {
+    let rel_path = rel_path.replace('\\', "/");
+    STANDARD_ROOTS.iter().any(|dir| rel_path.starts_with(dir))
+        || matches!(
+            rel_path.as_str(),
+            "bootstrap/app.php" | "bootstrap/providers.php"
+        )
+}
+
+pub fn psr4_roots(composer: &str) -> Vec<String> {
+    let mut roots: Vec<String> = crate::casts::psr4(composer)
+        .into_iter()
+        .map(|(_, dir)| dir.replace('\\', "/"))
+        .filter(|dir| {
+            !dir.is_empty()
+                && !dir.starts_with("vendor/")
+                && !STANDARD_ROOTS
+                    .iter()
+                    .any(|std| dir.starts_with(std) || std.starts_with(dir.as_str()))
+        })
+        .collect();
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+fn normalize_root(dir: &str) -> String {
+    let mut dir = dir.replace('\\', "/");
+    if !dir.is_empty() && !dir.ends_with('/') {
+        dir.push('/');
+    }
+    dir
+}
+
+/// Narrow scan roots for one published config basename (lazy, on Ctrl+click).
+/// Returns the folder containing the package's `config/` / `Config/` dir so
+/// install-time indexing never walks `vendor/`.
+pub fn vendor_config_scan_roots(
+    project: &openidea_plugin::Project,
+    root: &str,
+    name: &str,
+) -> Vec<String> {
+    use crate::project::{find, rel};
+
+    if name.is_empty() || name.contains(['/', '\\', '.']) {
+        return Vec::new();
+    }
+    let mut roots = Vec::new();
+    for glob in [
+        format!("vendor/**/config/{name}.php"),
+        format!("vendor/**/Config/{name}.php"),
+    ] {
+        for path in find(project, root, &glob, 20) {
+            let relative = rel(root, &path).replace('\\', "/");
+            if relative.contains("/laravel/framework/") || relative.contains("/stubs/") {
+                continue;
+            }
+            for marker in ["/Config/", "/config/"] {
+                if let Some(i) = relative.rfind(marker) {
+                    roots.push(normalize_root(&relative[..i + 1]));
+                    break;
+                }
+            }
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+pub fn under_root(rel_path: &str, root: &str) -> bool {
+    let rel_path = rel_path.replace('\\', "/");
+    rel_path == root.trim_end_matches('/')
+        || rel_path.starts_with(root)
+        || (!root.ends_with('/') && rel_path.starts_with(&format!("{root}/")))
+}
+
 fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
@@ -177,21 +263,15 @@ pub struct Index {
 
 pub fn indexed(rel_path: &str) -> bool {
     let rel_path = rel_path.replace('\\', "/");
-    rel_path.ends_with(".php")
-        && [
-            "app/",
-            "database/",
-            "routes/",
-            "tests/",
-            "config/",
-            "resources/views/",
-        ]
-        .iter()
-        .any(|dir| rel_path.starts_with(dir))
-        || matches!(
-            rel_path.as_str(),
-            "bootstrap/app.php" | "bootstrap/providers.php"
-        )
+    rel_path.ends_with(".php") && source_root(&rel_path)
+}
+
+pub fn indexed_in(rel_path: &str, extra_roots: &[String]) -> bool {
+    let rel_path = rel_path.replace('\\', "/");
+    if !(rel_path.ends_with(".php") || rel_path.ends_with(".blade.php")) {
+        return false;
+    }
+    indexed(&rel_path) || extra_roots.iter().any(|root| under_root(&rel_path, root))
 }
 
 impl Index {
