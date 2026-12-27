@@ -142,14 +142,15 @@ pub fn missing_methods(
     psr4: &[(String, String)],
     read: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<Missing> {
-    missing_methods_with_root(text, psr4, read, crate::index::routes::APP_CONTROLLERS)
+    let source = crate::routefiles::RouteFiles::default().source("routes/web.php");
+    missing_methods_in(text, psr4, read, &source)
 }
 
-pub fn missing_methods_with_root(
+pub fn missing_methods_in(
     text: &str,
     psr4: &[(String, String)],
     read: &dyn Fn(&str) -> Option<String>,
-    root_ns: &str,
+    source: &crate::index::routes::Source,
 ) -> Vec<Missing> {
     let path_of = |fqn: &str| -> Option<String> {
         psr4.iter().find_map(|(ns, dir)| {
@@ -171,7 +172,7 @@ pub fn missing_methods_with_root(
         Some((text, namespace))
     };
     let mut out: Vec<Missing> = Vec::new();
-    for route in crate::index::parse_routes_with_root(text, root_ns) {
+    for route in crate::index::parse_routes_in(text, source) {
         let Some((short, method)) = &route.action else {
             continue;
         };
@@ -337,14 +338,8 @@ impl Laravel {
                 }
             }
         }
-        let is_route_file = !own.ends_with(".blade.php")
-            && (own.starts_with("routes/")
-                || (crate::modules::route_file_source(&own).is_some()
-                    && crate::modules::namespace_for_route_file(
-                        &own,
-                        self.modules_for(project, root),
-                    )
-                    .is_some()));
+        let is_route_file =
+            !own.ends_with(".blade.php") && self.route_files(project, root).holds(&own);
         if is_route_file
             && openidea_plugin::host::setting_bool("missingControllerMethodInspection")
                 .unwrap_or(true)
@@ -370,17 +365,11 @@ impl Laravel {
         path: &str,
         text: &str,
     ) -> Vec<Missing> {
-        let composer = project.read_file("composer.json").unwrap_or_default();
-        let psr4 = crate::casts::psr4(&composer);
+        let psr4 = crate::modules::psr4(project, root);
         let read = |p: &str| project.read_file(p).ok();
         let own = rel(root, path).replace('\\', "/");
-        let root_ns = if crate::modules::route_file_source(&own).is_some() {
-            crate::modules::namespace_for_route_file(&own, self.modules_for(project, root))
-                .unwrap_or_else(|| crate::index::routes::APP_CONTROLLERS.to_owned())
-        } else {
-            crate::index::routes::APP_CONTROLLERS.to_owned()
-        };
-        missing_methods_with_root(text, &psr4, &read, &root_ns)
+        let source = self.route_files(project, root).source(&own);
+        missing_methods_in(text, &psr4, &read, &source)
     }
 
     pub(crate) fn create_at(
@@ -392,14 +381,8 @@ impl Laravel {
     ) -> Option<CreateRef> {
         let own = rel(root, &doc.path).replace('\\', "/");
         let blade = own.ends_with(".blade.php");
-        let is_route_file = !blade
-            && (own.starts_with("routes/")
-                || (crate::modules::route_file_source(&own).is_some()
-                    && crate::modules::namespace_for_route_file(
-                        &own,
-                        self.modules_for(project, root),
-                    )
-                    .is_some()));
+        let is_route_file =
+            !own.ends_with(".blade.php") && self.route_files(project, root).holds(&own);
         if is_route_file {
             return self
                 .controller_gaps(project, root, &doc.path, &doc.text)

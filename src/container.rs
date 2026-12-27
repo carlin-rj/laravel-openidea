@@ -8,9 +8,6 @@ use std::collections::{BTreeSet, VecDeque};
 
 const MAX_TYPE_HOPS: usize = 12;
 
-/// Resolve Go to Definition for method calls on container-resolved classes:
-/// `app(Foo::class)->bar()`, `resolve(Foo::class)->bar()`, `App::make(Foo::class)->bar()`,
-/// `app()->make(Foo::class)->bar()`, and local `$svc = app(Foo::class); $svc->bar()`.
 pub fn definition(project: &Project, root: &str, text: &str, cursor: usize) -> Option<Location> {
     let (start, end) = eloquent::word_span(text, cursor)?;
     let method = &text[start..end];
@@ -21,7 +18,7 @@ pub fn definition(project: &Project, root: &str, text: &str, cursor: usize) -> O
     let raw_class = receiver_class(text, arrow_start)?;
     let fqn = resolve_class_fqn(text, &raw_class)?;
 
-    let project_map = project_psr4(project);
+    let project_map = crate::modules::psr4(project, root);
     let mut vendor_map: Option<Vec<(String, String)>> = None;
 
     let mut queue = VecDeque::new();
@@ -312,22 +309,6 @@ fn resolve_class_fqn(text: &str, raw_class: &str) -> Option<String> {
         return Some(indexer::resolve(&own, &ns, &imports));
     }
     Some(indexer::resolve(raw_class, &ns, &imports))
-}
-
-fn project_psr4(project: &Project) -> Vec<(String, String)> {
-    let composer = project.read_file("composer.json").unwrap_or_default();
-    let mut map = casts::psr4(&composer);
-    if !map.iter().any(|(ns, _)| ns == "App\\") {
-        map.push(("App\\".to_owned(), "app/".to_owned()));
-    }
-    if (composer.contains("nwidart/laravel-modules")
-        || project.exists("modules_statuses.json").unwrap_or(false))
-        && !map.iter().any(|(ns, _)| ns == "Modules\\")
-    {
-        map.push(("Modules\\".to_owned(), "Modules/".to_owned()));
-    }
-    map.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
-    map
 }
 
 fn vendor_psr4(project: &Project) -> Vec<(String, String)> {

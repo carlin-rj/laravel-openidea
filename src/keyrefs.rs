@@ -1,4 +1,5 @@
 use crate::index::RefKind;
+use crate::index::routes::Source;
 use crate::php;
 use crate::refs::{self, Want};
 
@@ -31,8 +32,8 @@ fn literal(text: &str, start: usize, end: usize) -> Option<(usize, &str)> {
     (!inner.contains(['\\', '$'])).then_some((start, inner))
 }
 
-pub fn route_definitions(text: &str) -> Vec<Found> {
-    crate::index::routes::parse(text)
+pub fn route_definitions(text: &str, source: &Source) -> Vec<Found> {
+    crate::index::routes::parse_in(text, source)
         .into_iter()
         .filter(|r| {
             !r.detail
@@ -71,11 +72,19 @@ pub fn array_definitions(key_prefix: &str, file: &str, text: &str) -> Vec<Found>
 }
 
 pub fn config_file(rel_path: &str) -> Option<String> {
+    if let Some(name) = crate::modules::config_name(rel_path) {
+        return Some(name);
+    }
     let name = rel_path.strip_prefix("config/")?.strip_suffix(".php")?;
     (!name.is_empty()).then(|| name.replace('/', "."))
 }
 
 pub fn translation_file(rel_path: &str) -> Option<String> {
+    if let Some((module, rest)) = crate::modules::lang_file(rel_path) {
+        let (locale, file) = rest.split_once('/')?;
+        let file = file.strip_suffix(".php").filter(|f| !f.is_empty())?;
+        return (locale != "vendor").then(|| format!("{module}::{}", file.replace('/', ".")));
+    }
     let rest = rel_path.strip_prefix("resources/").unwrap_or(rel_path);
     let (locale, file) = rest.strip_prefix("lang/")?.split_once('/')?;
     if locale == "vendor" || locale.is_empty() {
@@ -155,7 +164,7 @@ mod tests {
     #[test]
     fn anchors_route_names_on_their_last_segment() {
         let text = "<?php\nRoute::get('/', HomeController::class)->name('home');\nRoute::name('admin.')->group(function () {\n    Route::post('/users', [UserController::class, 'store'])->name('users.store');\n    Route::name('reports.')->group(function () {\n        Route::get('/daily', DailyController::class)->name('daily');\n    });\n});\nRoute::resource('photos', PhotoController::class);\n";
-        let found = route_definitions(text);
+        let found = route_definitions(text, &Source::default());
         assert_eq!(
             spans(text, &found),
             [
@@ -169,7 +178,7 @@ mod tests {
     #[test]
     fn skips_route_names_whose_prefix_has_no_dot() {
         let text = "<?php\nRoute::name('admin')->group(function () {\n    Route::get('/u', UserController::class)->name('users');\n});\n";
-        assert!(route_definitions(text).is_empty());
+        assert!(route_definitions(text, &Source::default()).is_empty());
     }
 
     #[test]

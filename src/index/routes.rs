@@ -1,7 +1,7 @@
 use super::Entry;
 use crate::indexer;
 use crate::php::{CallKind, Kind, Token, callee_before, tokenize};
-use crate::project::{Lines, find};
+use crate::project::Lines;
 use openidea_plugin::{Location, Project};
 use std::collections::BTreeMap;
 
@@ -25,30 +25,50 @@ pub struct Route {
     pub class_fqn: Option<String>,
 }
 
-pub fn index(project: &Project, root: &str) -> Vec<Entry> {
-    let mut out = Vec::new();
-    for path in find(project, root, "routes/**/*.php", 1000) {
+pub fn index_all(project: &Project, root: &str) -> (Vec<Entry>, Vec<Entry>) {
+    let mut named = Vec::new();
+    let mut action_entries = Vec::new();
+    let route_files = crate::routefiles::RouteFiles::load(project, root);
+    for path in route_files.paths(project, root) {
         let Ok(text) = crate::project::read_listed(project, &path) else {
             continue;
         };
         let lines = Lines::new(&text);
-        out.extend(parse(&text).into_iter().filter_map(|r| {
-            Some(Entry {
-                key: r.name?,
-                detail: r.detail,
-                location: Location {
-                    path: path.clone(),
-                    range: lines.range(&text, r.start, r.end),
-                },
-            })
-        }));
+        let source = route_files.source(&crate::project::rel(root, &path).replace('\\', "/"));
+        for r in parse_in(&text, &source) {
+            if let Some(name) = &r.name {
+                named.push(Entry {
+                    key: name.clone(),
+                    detail: r.detail.clone(),
+                    location: Location {
+                        path: path.clone(),
+                        range: lines.range(&text, r.start, r.end),
+                    },
+                });
+            }
+            if let Some((class, method)) = r.action {
+                let detail = match (&r.name, &r.detail) {
+                    (Some(n), Some(d)) => format!("{d} · {n}"),
+                    (None, Some(d)) => d.clone(),
+                    (Some(n), None) => n.clone(),
+                    (None, None) => String::new(),
+                };
+                action_entries.push(Entry::new(
+                    format!("{class}@{method}"),
+                    Some(detail),
+                    &path,
+                    lines.range(&text, r.start, r.end),
+                ));
+            }
+        }
     }
-    out.extend(super::folio::named_routes(project, root));
+    named.extend(super::folio::named_routes(project, root));
     if let Ok(text) = project.read_file(CACHE) {
-        let known: std::collections::BTreeSet<String> = out.iter().map(|e| e.key.clone()).collect();
+        let known: std::collections::BTreeSet<String> =
+            named.iter().map(|e| e.key.clone()).collect();
         let lines = Lines::new(&text);
         let path = crate::project::join(root, CACHE);
-        out.extend(
+        named.extend(
             cached(&text)
                 .into_iter()
                 .filter(|r| !known.contains(&r.name))
@@ -62,8 +82,8 @@ pub fn index(project: &Project, root: &str) -> Vec<Entry> {
                 }),
         );
     }
-    out.sort_by(|a, b| a.key.cmp(&b.key));
-    out
+    named.sort_by(|a, b| a.key.cmp(&b.key));
+    (named, action_entries)
 }
 
 pub const CACHE: &str = "bootstrap/cache/routes-v7.php";
@@ -140,34 +160,6 @@ pub fn cached(text: &str) -> Vec<Cached> {
     out
 }
 
-pub fn actions(project: &Project, root: &str) -> Vec<Entry> {
-    let mut out = Vec::new();
-    for path in find(project, root, "routes/**/*.php", 1000) {
-        let Ok(text) = crate::project::read_listed(project, &path) else {
-            continue;
-        };
-        let lines = Lines::new(&text);
-        for r in parse(&text) {
-            let Some((class, method)) = r.action else {
-                continue;
-            };
-            let detail = match (&r.name, &r.detail) {
-                (Some(n), Some(d)) => format!("{d} · {n}"),
-                (None, Some(d)) => d.clone(),
-                (Some(n), None) => n.clone(),
-                (None, None) => String::new(),
-            };
-            out.push(Entry::new(
-                format!("{class}@{method}"),
-                Some(detail),
-                &path,
-                lines.range(&text, r.start, r.end),
-            ));
-        }
-    }
-    out
-}
-
 #[derive(Default)]
 struct Chain {
     name: Option<(String, usize, usize)>,
@@ -208,7 +200,8 @@ fn join_namespace(base: &str, add: &str) -> String {
         return format!("\\{}", abs.trim_end_matches('\\'));
     }
     let add = trimmed.trim_end_matches('\\');
-    if base.is_empty() {
+    let vendor = |ns: &str| ns.split_once('\\').map(|(first, _)| first.to_owned());
+    if base.is_empty() || vendor(add).is_some_and(|first| vendor(base) == Some(first)) {
         add.to_owned()
     } else if add.is_empty() {
         base.to_owned()
@@ -218,6 +211,30 @@ fn join_namespace(base: &str, add: &str) -> String {
 }
 
 pub const APP_CONTROLLERS: &str = "App\\Http\\Controllers";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Source {
+    pub namespace: String,
+    pub name: String,
+    pub uri: String,
+    pub dotted_names: bool,
+}
+
+impl Source {
+    pub fn enter(&mut self, attribute: &str, value: &str) {
+        match attribute {
+            "namespace" => {
+                self.namespace = join_namespace(&self.namespace, value)
+                    .trim_start_matches('\\')
+                    .to_owned();
+            }
+            "prefix" => self.uri = join_uri(&self.uri, value),
+            "as" if self.name.is_empty() => self.name = value.to_owned(),
+            "as" => self.name = format!("{}.{value}", self.name),
+            _ => {}
+        }
+    }
+}
 
 fn resolve_string_fqn(raw: &str, active_ns: &str) -> (String, String) {
     let trimmed = raw.trim();
@@ -372,28 +389,91 @@ fn emit(done: Chain, prefix: &str, uri_prefix: &str, out: &mut Vec<Route>) {
     }
 }
 
+#[cfg(test)]
 pub fn parse(text: &str) -> Vec<Route> {
-    parse_with_root(text, APP_CONTROLLERS)
+    parse_in(
+        text,
+        &Source {
+            namespace: APP_CONTROLLERS.to_owned(),
+            ..Source::default()
+        },
+    )
 }
 
-pub fn parse_with_root(text: &str, root_ns: &str) -> Vec<Route> {
-    let root_ns = root_ns.trim_end_matches('\\');
+fn routes_call(tokens: &[Token], action: usize) -> bool {
+    let mut depth = 0usize;
+    let mut i = action;
+    let open = loop {
+        let Some(k) = i.checked_sub(1) else {
+            return false;
+        };
+        i = k;
+        match tokens[i].kind {
+            Kind::Close(_) => depth += 1,
+            Kind::Open('(') if depth == 0 => break i,
+            Kind::Open(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    };
+    let mut at = open;
+    while let Some(op) = at.checked_sub(2) {
+        if !matches!(tokens[op].kind, Kind::ObjectOp | Kind::DoubleColon) {
+            return false;
+        }
+        let Some(before) = op.checked_sub(1) else {
+            return false;
+        };
+        match &tokens[before].kind {
+            Kind::Ident(name) | Kind::Var(name) => {
+                let name = name.rsplit('\\').next().unwrap_or(name);
+                return ["route", "router", "app", "api"]
+                    .iter()
+                    .any(|known| name.eq_ignore_ascii_case(known));
+            }
+            Kind::Close(')') => {
+                let mut depth = 0usize;
+                let mut k = before;
+                loop {
+                    match tokens[k].kind {
+                        Kind::Close(_) => depth += 1,
+                        Kind::Open(_) => depth -= 1,
+                        _ => {}
+                    }
+                    if depth == 0 {
+                        break;
+                    }
+                    let Some(previous) = k.checked_sub(1) else {
+                        return false;
+                    };
+                    k = previous;
+                }
+                at = k;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub fn parse_in(text: &str, source: &Source) -> Vec<Route> {
+    let root_ns = source.namespace.trim_end_matches('\\');
     let (file_ns, imports) = indexer::imports(text);
     let tokens = tokenize(text, 0, text.len());
     let mut frames: Vec<Frame> = Vec::new();
     let mut chains: Vec<Chain> = vec![Chain::default()];
     let mut out = Vec::new();
     let prefix = |frames: &[Frame]| {
-        frames
-            .iter()
-            .filter_map(|f| f.group.as_deref())
-            .collect::<String>()
+        let joint = if source.dotted_names { "." } else { "" };
+        std::iter::once(source.name.as_str())
+            .chain(frames.iter().filter_map(|f| f.group.as_deref()))
+            .filter(|name| !name.is_empty())
+            .fold(String::new(), |acc, name| acc + name + joint)
     };
     let uri_prefix = |frames: &[Frame]| {
         frames
             .iter()
             .filter_map(|f| f.uri.as_deref())
-            .fold(String::new(), |acc, p| join_uri(&acc, p))
+            .fold(source.uri.clone(), |acc, p| join_uri(&acc, p))
     };
     let namespace_prefix = |frames: &[Frame], extra: Option<&str>| {
         let ns = frames
@@ -636,7 +716,7 @@ pub fn parse_with_root(text: &str, root_ns: &str) -> Vec<Route> {
                     ("only", _, _) => chain.only.push(value.clone()),
                     ("except", _, _) => chain.except.push(value.clone()),
                     ("match", 1, false) => chain.uri = Some((value.clone(), t.start, t.end)),
-                    ("match", 2, false) => apply_string_action(
+                    ("match", 2, false) if routes_call(&tokens, i) => apply_string_action(
                         chain,
                         value,
                         t.start,
@@ -645,7 +725,7 @@ pub fn parse_with_root(text: &str, root_ns: &str) -> Vec<Route> {
                         active_ctrl.as_ref(),
                         false,
                     ),
-                    ("fallback", 0, false) => {
+                    ("fallback", 0, false) if routes_call(&tokens, i) => {
                         if chain.verb.is_none() {
                             chain.verb = Some("fallback".to_owned());
                         }
@@ -680,7 +760,9 @@ pub fn parse_with_root(text: &str, root_ns: &str) -> Vec<Route> {
                         chain.uri = Some((value.clone(), t.start, t.end));
                     }
                     (verb, 1, false)
-                        if VERBS.contains(&verb) && verb != "match" && verb != "view" =>
+                        if VERBS.contains(&verb)
+                            && !matches!(verb, "match" | "view")
+                            && routes_call(&tokens, i) =>
                     {
                         apply_string_action(
                             chain,
@@ -904,6 +986,21 @@ Route::controller(OrderController::class)->group(function () {
                     None,
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn calls_with_two_strings_are_not_routes() {
+        let text = "<?php\nRoute::get('/a', function () {\n    Cache::get('users', 'none');\n    Http::post('https://a.test', 'body');\n    session()->get('cart', 'empty');\n    $request->get('page', 'one');\n});\n";
+        assert!(parse(text).is_empty(), "{:?}", parse(text));
+    }
+
+    #[test]
+    fn full_class_names_are_not_prefixed_again() {
+        let text = "<?php\nRoute::get('/a', 'App\\Http\\Controllers\\HomeController@index');\n";
+        assert_eq!(
+            parse(text)[0].class_fqn.as_deref(),
+            Some("App\\Http\\Controllers\\HomeController")
         );
     }
 }

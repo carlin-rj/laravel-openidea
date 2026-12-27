@@ -1,5 +1,6 @@
 use crate::hierarchy::{self, ProjectSymbol};
 use crate::index::RefKind;
+use crate::modules;
 use crate::php;
 use crate::project::{Lines, find, join, read_listed, rel};
 use crate::refs::{self, Want};
@@ -12,6 +13,26 @@ use std::time::{Duration, Instant};
 
 const LIMIT: u32 = 20_000;
 const VENDOR_CONFIG_FILE_LIMIT: u32 = 80;
+const MAX_SLICE_BYTES: usize = 450_000;
+
+fn is_priority_module_path(rel_path: &str) -> bool {
+    [
+        "/Http/Controllers/",
+        "/Providers/",
+        "/Http/Requests/",
+        "/Http/Resources/",
+        "/Enums/",
+        "/Observers/",
+        "/Events/",
+        "/Listeners/",
+        "/Policies/",
+        "/Rules/",
+        "/Casts/",
+        "/Services/",
+    ]
+    .iter()
+    .any(|part| rel_path.contains(part))
+}
 
 pub fn scanned(rel_path: &str) -> bool {
     rel_path.ends_with(".php")
@@ -24,13 +45,15 @@ pub fn scanned(rel_path: &str) -> bool {
         ]
         .iter()
         .any(|dir| rel_path.starts_with(dir))
-            || matches!(rel_path, "bootstrap/app.php" | "bootstrap/providers.php"))
+            || matches!(rel_path, "bootstrap/app.php" | "bootstrap/providers.php")
+            || modules::is_scanned_path(rel_path))
 }
 
 #[derive(Default)]
 pub struct Store {
     listed: bool,
     roots_loaded: bool,
+    module_roots: Vec<String>,
     pending: Vec<String>,
     extra_roots: Vec<String>,
     vendor_config_done: BTreeSet<String>,
@@ -73,23 +96,36 @@ impl Store {
 
     fn list(&mut self, project: &Project, root: &str) {
         self.roots_loaded = false;
-        self.ensure_roots(project);
+        self.ensure_roots(project, root);
         let mut globs: Vec<String> = GLOBS.iter().map(|g| (*g).to_owned()).collect();
         for dir in &self.extra_roots {
             globs.push(format!("{dir}**/*.php"));
         }
         globs.sort();
         globs.dedup();
-        let mut paths: Vec<String> = globs
+        let mut core: Vec<String> = globs
             .iter()
             .flat_map(|glob| find(project, root, glob, LIMIT))
             .map(|p| rel(root, &p).replace('\\', "/"))
-            .filter(|r| !r.starts_with("bootstrap/cache/"))
+            .filter(|r| !r.starts_with("bootstrap/cache/") && !modules::is_module_path(r))
             .collect();
-        paths.sort();
-        paths.dedup();
-        paths.reverse();
-        self.pending = paths;
+        core.sort();
+        core.dedup();
+        core.reverse();
+
+        let mut mod_paths: Vec<String> = modules::find_in_enabled(project, root, "**/*.php", LIMIT)
+            .into_iter()
+            .map(|p| rel(root, &p).replace('\\', "/"))
+            .collect();
+        mod_paths.sort();
+        mod_paths.dedup();
+        let (mut mod_priority, mut mod_rest): (Vec<String>, Vec<String>) = mod_paths
+            .into_iter()
+            .partition(|p| is_priority_module_path(p));
+        mod_rest.reverse();
+        mod_priority.reverse();
+
+        self.pending = [mod_rest, mod_priority, core].concat();
         self.listed = true;
     }
 
@@ -121,10 +157,14 @@ impl Store {
         if !self.listed {
             self.list(project, root);
         }
+        let mut bytes = 0usize;
         while let Some(rel_path) = self.pending.pop() {
             let text = read_listed(project, &crate::project::join(root, &rel_path)).ok();
+            if let Some(t) = text.as_deref() {
+                bytes += t.len();
+            }
             self.put(&rel_path, text.as_deref());
-            if started.elapsed() >= budget {
+            if started.elapsed() >= budget || (!budget.is_zero() && bytes >= MAX_SLICE_BYTES) {
                 break;
             }
         }
@@ -132,24 +172,36 @@ impl Store {
     }
 
     pub fn tracks(&self, rel_path: &str) -> bool {
+        if modules::is_module_path(rel_path) {
+            return rel_path.ends_with(".php")
+                && self
+                    .module_roots
+                    .iter()
+                    .any(|prefix| rel_path.starts_with(prefix));
+        }
         usages::indexed_in(rel_path, &self.extra_roots)
     }
 
-    pub fn ensure_roots(&mut self, project: &Project) {
+    pub fn ensure_roots(&mut self, project: &Project, root: &str) {
         if self.roots_loaded {
             return;
         }
         let composer = project.read_file("composer.json").unwrap_or_default();
-        self.extra_roots = usages::psr4_roots(&composer);
+        self.module_roots = modules::enabled_roots(project, root);
+        self.extra_roots = usages::psr4_roots(&composer)
+            .into_iter()
+            .filter(|dir| !modules::is_module_path(&format!("{dir}x/")))
+            .collect();
         self.roots_loaded = true;
     }
 
     pub fn update(&mut self, project: &Project, root: &str, path: &str) {
         let rel_path = rel(root, path).replace('\\', "/");
-        if rel_path == "composer.json" {
-            self.roots_loaded = false;
+        if modules::changes_modules(&rel_path) {
+            *self = Self::default();
+            return;
         }
-        self.ensure_roots(project);
+        self.ensure_roots(project, root);
         if !self.tracks(&rel_path) {
             return;
         }
@@ -158,8 +210,6 @@ impl Store {
         self.put(&rel_path, text.as_deref());
     }
 
-    /// Lazily index `config('name…')` usages inside the vendor package that publishes
-    /// `config/{name}.php`. Kept out of install-time indexing for WASM fuel budgets.
     pub fn ensure_vendor_config_usages(&mut self, project: &Project, root: &str, name: &str) {
         let name = name.rsplit('.').next().unwrap_or(name);
         if name.is_empty() || !self.vendor_config_done.insert(name.to_owned()) {

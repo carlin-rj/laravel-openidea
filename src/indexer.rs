@@ -2,7 +2,7 @@ use crate::Laravel;
 use crate::index::RefKind;
 use crate::php::{Kind, Token, tokenize};
 use crate::project::{Lines, rel};
-use crate::{casts, eloquent, keyrefs, related, resources, usages};
+use crate::{eloquent, keyrefs, related, resources, usages};
 use openidea_plugin::Project;
 use openidea_plugin::indexing::{Anchor, Document, DocumentIndexer, Edges};
 use std::collections::{BTreeMap, BTreeSet};
@@ -202,7 +202,8 @@ impl Laravel {
         text: &str,
     ) -> Edges {
         let mut edges = Edges::default();
-        if !usages::indexed(own) {
+        let module_file = crate::modules::is_module_path(own);
+        if !(usages::indexed(own) || module_file) {
             return edges;
         }
         let blade = own.ends_with(".blade.php");
@@ -211,8 +212,7 @@ impl Laravel {
             key,
             range: lines.range(text, start, end),
         };
-        let composer = project.read_file("composer.json").unwrap_or_default();
-        let prefixes: Vec<String> = casts::psr4(&composer)
+        let prefixes: Vec<String> = crate::modules::psr4(project, root)
             .into_iter()
             .map(|(namespace, _)| namespace)
             .filter(|n| !n.is_empty())
@@ -240,7 +240,7 @@ impl Laravel {
                 }
             }
         }
-        if blade || !(own.starts_with("app/") || own.starts_with("database/")) {
+        if blade || !(own.starts_with("app/") || own.starts_with("database/") || module_file) {
             return edges;
         }
         let model = self.model_of_file(project, root, path);
@@ -324,10 +324,8 @@ impl Laravel {
         } else {
             Vec::new()
         };
-        // Avoid VIEW_SLICE (2.5 s) scanning inside DocumentIndexer::index so the
-        // single-threaded WASM actor never starves 50 ms edit-path calls.
         let (event_models, cast_models) = if include_events || include_casts {
-            let scan = self.store(root).scan();
+            let scan = self.scan_within(project, root, crate::RELATED_SLICE);
             (
                 if include_events {
                     related::event_models(&scan, &models)
@@ -348,7 +346,8 @@ impl Laravel {
             routes,
             event_models,
             cast_models,
-            route_root_ns: None,
+            route_file: false,
+            route_source: Default::default(),
         }
     }
 
@@ -367,11 +366,13 @@ impl Laravel {
         if !(usages::indexed(own) || module_file) {
             return edges;
         }
-        let is_route_file = own.starts_with("routes/") || own.contains("/Routes/");
-        let route_root_ns = self.module_route_namespace(project, root, own);
-        let ctx = if is_route_file || own.starts_with("Modules/") {
+        let route_files = self.route_files(project, root);
+        let route_file = route_files.holds(own);
+        let route_source = route_files.source(own);
+        let ctx = if route_file || module_file {
             related::Context {
-                route_root_ns,
+                route_file,
+                route_source,
                 ..Default::default()
             }
         } else {
@@ -383,10 +384,7 @@ impl Laravel {
                 || own.starts_with("app/Notifications/");
             let include_casts =
                 own.starts_with("app/") && !own.starts_with("app/Http/Controllers/");
-            let mut ctx =
-                self.related_context(project, root, include_routes, include_events, include_casts);
-            ctx.route_root_ns = route_root_ns;
-            ctx
+            self.related_context(project, root, include_routes, include_events, include_casts)
         };
         let found = related::zoned(related::find(own, text, &ctx), own);
         let lines = Lines::new(text);
@@ -399,21 +397,15 @@ impl Laravel {
         edges
     }
 
-    /// Controller method declarations (`definitions`) and route actions (`references`)
-    /// share `laravel-action#{fqn}@{method}`, so OpenIDEA's Show Usages / ⌘+click on a
-    /// controller method declaration (`include_declaration = false`) jumps straight to
-    /// the route action(s).
-    fn action_edges_in(&self, project: &Project, root: &str, own: &str, text: &str) -> Edges {
+    fn action_edges_in(&mut self, project: &Project, root: &str, own: &str, text: &str) -> Edges {
         let mut edges = Edges::default();
         if !own.ends_with(".php") || own.ends_with(".blade.php") {
             return edges;
         }
         let lines = Lines::new(text);
-        if own.starts_with("routes/") || own.contains("/Routes/") {
-            let root_ns = self
-                .module_route_namespace(project, root, own)
-                .unwrap_or_else(|| crate::index::routes::APP_CONTROLLERS.to_owned());
-            for route in crate::index::parse_routes_with_root(text, &root_ns) {
+        let route_files = self.route_files(project, root);
+        if route_files.holds(own) {
+            for route in crate::index::parse_routes_in(text, &route_files.source(own)) {
                 let Some((class, method)) = &route.action else {
                     continue;
                 };
@@ -442,7 +434,7 @@ impl Laravel {
             }
             return edges;
         }
-        if own.starts_with("app/Http/Controllers/") || own.contains("/Http/Controllers/") {
+        if own.starts_with("app/Http/Controllers/") || crate::modules::is_controller(own) {
             let Some(class) = crate::index::parse_class(text) else {
                 return edges;
             };
@@ -488,9 +480,9 @@ impl Laravel {
             range: lines.range(text, start, end),
         };
         let mut definitions = Vec::new();
-        let is_route_file = own.starts_with("routes/") || own.contains("/Routes/");
-        if is_route_file {
-            definitions.extend(keyrefs::route_definitions(text));
+        let route_files = self.route_files(project, root);
+        if route_files.holds(own) {
+            definitions.extend(keyrefs::route_definitions(text, &route_files.source(own)));
         } else if let Some(file) = keyrefs::config_file(own) {
             definitions.extend(keyrefs::array_definitions(keyrefs::CONFIG, &file, text));
         } else if let Some(file) = keyrefs::translation_file(own) {
@@ -505,7 +497,7 @@ impl Laravel {
         edges.definitions = definitions.into_iter().map(anchor).collect();
         {
             let store = self.store(root);
-            store.ensure_roots(project);
+            store.ensure_roots(project, root);
             if !store.tracks(own) {
                 return edges;
             }
@@ -528,6 +520,7 @@ impl Laravel {
     }
 
     fn literal_keys(&mut self, kind: RefKind, project: &Project, root: &str) -> BTreeSet<String> {
+        let route_files = self.route_files(project, root);
         self.cache
             .get(kind, project, root)
             .iter()
@@ -536,7 +529,7 @@ impl Laravel {
                 let range = e.location.range;
                 match kind {
                     RefKind::Route => {
-                        (own.starts_with("routes/") || own.contains("/Routes/"))
+                        route_files.holds(&own)
                             && !e
                                 .detail
                                 .as_deref()

@@ -163,14 +163,12 @@ pub fn parse_class(text: &str) -> Option<Class> {
 pub fn controller_methods(project: &Project, root: &str) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut paths = find(project, root, "app/**/Controllers/**/*.php", 5000);
-    for module in crate::modules::discover(project, root) {
-        paths.extend(find(
-            project,
-            root,
-            &format!("{}/Http/Controllers/**/*.php", module.root),
-            5000,
-        ));
-    }
+    paths.extend(crate::modules::find_in_enabled(
+        project,
+        root,
+        "Http/Controllers/**/*.php",
+        5000,
+    ));
     paths.sort();
     paths.dedup();
     for path in paths {

@@ -1,6 +1,8 @@
 use crate::Laravel;
 use crate::audit::Logged;
 use crate::index::RefKind;
+use crate::index::routes::Source;
+use crate::modules;
 use crate::php::{self, Kind, is_blade};
 use crate::project::{Lines, find, rel};
 use crate::refs::{self, Want};
@@ -349,6 +351,13 @@ fn action(title: String, pending: &Pending) -> CodeAction {
 }
 
 impl Laravel {
+    fn known_route_source(&self, root: &str, rel_path: &str) -> Source {
+        self.route_files
+            .get(root)
+            .map(|files| files.source(rel_path))
+            .unwrap_or_default()
+    }
+
     fn definition_key(
         &mut self,
         root: &str,
@@ -361,11 +370,12 @@ impl Laravel {
         if let Some((_, file)) = lang_file(&rel_path) {
             return translation_key(text, start, &file).map(|k| (RefKind::Translation, k));
         }
-        if !rel_path.starts_with("routes/") || start == 0 || !names_route(text, start - 1) {
+        if !modules::is_route_file(&rel_path) || start == 0 || !names_route(text, start - 1) {
             return None;
         }
+        let source = self.known_route_source(root, &rel_path);
         let dotted = format!(".{local}");
-        crate::index::routes::parse(text)
+        crate::index::parse_routes_in(text, &source)
             .into_iter()
             .filter_map(|r| {
                 let name = r.name?;
@@ -824,16 +834,18 @@ impl Laravel {
 
     pub(crate) fn remember_original(&mut self, root: &str, path: &str, text: &str, replace: bool) {
         let rel_path = rel(root, path).replace('\\', "/");
-        if defined_keys(&rel_path, "").is_none() {
+        let source = self.known_route_source(root, &rel_path);
+        if defined_keys(&rel_path, "", &source).is_none() {
             return;
         }
         let key = path_key(path);
         match self.originals.get(&key) {
             Some(old) if !replace || old == text => return,
             Some(old) => {
-                if let (Some((kind, before)), Some((_, after))) =
-                    (defined_keys(&rel_path, old), defined_keys(&rel_path, text))
-                {
+                if let (Some((kind, before)), Some((_, after))) = (
+                    defined_keys(&rel_path, old, &source),
+                    defined_keys(&rel_path, text, &source),
+                ) {
                     self.remember_renames(&key, kind, before, after);
                 }
             }
@@ -885,9 +897,9 @@ pub(crate) fn path_key(path: &str) -> String {
     key
 }
 
-fn defined_keys(rel_path: &str, text: &str) -> Option<(RefKind, Vec<String>)> {
-    if rel_path.starts_with("routes/") {
-        let names = crate::index::routes::parse(text)
+fn defined_keys(rel_path: &str, text: &str, source: &Source) -> Option<(RefKind, Vec<String>)> {
+    if modules::is_route_file(rel_path) {
+        let names = crate::index::parse_routes_in(text, source)
             .into_iter()
             .filter_map(|r| r.name)
             .collect();
@@ -998,17 +1010,20 @@ mod tests {
     fn route_names_and_translation_keys_defined_by_a_file() {
         let routes = "<?php\nRoute::get('/', X::class)->name('home');\nRoute::get('/a', Y::class)->name('a.index');\n";
         assert_eq!(
-            defined_keys("routes/web.php", routes),
+            defined_keys("routes/web.php", routes, &Source::default()),
             Some((RefKind::Route, vec!["home".into(), "a.index".into()]))
         );
         let lang = "<?php\nreturn ['title' => 'T', 'nav' => ['home' => 'H']];\n";
-        let (kind, keys) = defined_keys("lang/en/shop.php", lang).unwrap();
+        let (kind, keys) = defined_keys("lang/en/shop.php", lang, &Source::default()).unwrap();
         assert_eq!(kind, RefKind::Translation);
         assert!(
             keys.contains(&"shop.title".to_owned()) && keys.contains(&"shop.nav.home".to_owned()),
             "{keys:?}"
         );
-        assert_eq!(defined_keys("app/Models/User.php", ""), None);
+        assert_eq!(
+            defined_keys("app/Models/User.php", "", &Source::default()),
+            None
+        );
     }
 
     #[test]

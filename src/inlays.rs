@@ -1,5 +1,5 @@
 use crate::index::RefKind;
-use crate::index::routes::{Route, parse};
+use crate::index::routes::{Route, Source, parse_in};
 use crate::php;
 use crate::refs::{self, Want};
 use std::collections::BTreeMap;
@@ -37,8 +37,8 @@ fn literal(text: &str, start: usize, end: usize) -> &str {
     text.get(start..end).unwrap_or_default()
 }
 
-pub fn route_definitions(text: &str) -> Vec<Hint> {
-    let routes = parse(text);
+pub fn route_definitions(text: &str, source: &Source) -> Vec<Hint> {
+    let routes = parse_in(text, source);
     let mut resources: BTreeMap<(usize, usize), Vec<&Route>> = BTreeMap::new();
     let mut out = Vec::new();
     for route in &routes {
@@ -221,7 +221,7 @@ mod tests {
     fn route_files_show_what_group_prefixes_make() {
         let text = "<?php\nRoute::get('/', HomeController::class)->name('home');\nRoute::prefix('admin')->name('admin.')->group(function () {\n    Route::get('/users', [UserController::class, 'index'])->name('users.index');\n    Route::post('/users', [UserController::class, 'store']);\n});\nRoute::resource('photos', PhotoController::class)->only(['index', 'show']);\n";
         assert_eq!(
-            at(text, &route_definitions(text)),
+            at(text, &route_definitions(text, &Source::default())),
             [
                 (
                     "Route::get('/users', [UserController::class, 'index'])->name('users.index');"
@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn route_hints_follow_a_closure_to_the_end_of_the_route() {
         let text = "<?php\nRoute::prefix('v1')->group(function () {\n    Route::get('/ping', function () {\n        return 'pong';\n    })->name('ping');\n});\n";
-        let hints = route_definitions(text);
+        let hints = route_definitions(text, &Source::default());
         assert_eq!(hints.len(), 1);
         assert!(
             text[..hints[0].at].ends_with("->name('ping');"),

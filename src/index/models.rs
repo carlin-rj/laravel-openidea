@@ -90,6 +90,18 @@ fn parent_of(class: &Class) -> Option<&str> {
 fn models_in(project: &Project, root: &str) -> Vec<(String, String, Class)> {
     let mut paths = find(project, root, "app/Models/**/*.php", 5000);
     paths.extend(find(project, root, "app/**/Models/**/*.php", 5000));
+    paths.extend(crate::modules::find_in_enabled(
+        project,
+        root,
+        "Models/**/*.php",
+        5000,
+    ));
+    paths.extend(crate::modules::find_in_enabled(
+        project,
+        root,
+        "Entities/**/*.php",
+        5000,
+    ));
     paths.sort();
     paths.dedup();
     let classes: Vec<(String, String, Class)> = paths
@@ -129,6 +141,15 @@ fn inherit(models: &[(String, String, Class)], mut own: Vec<Entry>) -> Vec<Entry
         .iter()
         .filter_map(|(_, _, c)| Some((c.name.as_str(), parent_of(c)?)))
         .collect();
+    let mut by_owner: std::collections::BTreeMap<String, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    let mut defined: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (idx, e) in own.iter().enumerate() {
+        defined.insert(e.key.clone());
+        if let Some((owner, _)) = e.key.split_once('.') {
+            by_owner.entry(owner.to_owned()).or_default().push(idx);
+        }
+    }
     let mut inherited = Vec::new();
     for child in parents.keys() {
         let mut seen = std::collections::BTreeSet::new();
@@ -136,15 +157,15 @@ fn inherit(models: &[(String, String, Class)], mut own: Vec<Entry>) -> Vec<Entry
         while let Some(p) = parent
             && seen.insert(p)
         {
-            let prefix = format!("{p}.");
-            for e in own.iter().filter(|e| e.key.starts_with(&prefix)) {
-                let key = format!("{child}.{}", &e.key[prefix.len()..]);
-                let defined = own
-                    .iter()
-                    .chain(inherited.iter())
-                    .any(|o: &Entry| o.key == key);
-                if !defined {
-                    inherited.push(Entry { key, ..e.clone() });
+            if let Some(indices) = by_owner.get(p) {
+                for &idx in indices {
+                    let e = &own[idx];
+                    if let Some((_, member)) = e.key.split_once('.') {
+                        let key = format!("{child}.{member}");
+                        if defined.insert(key.clone()) {
+                            inherited.push(Entry { key, ..e.clone() });
+                        }
+                    }
                 }
             }
             parent = parents.get(p).copied();
@@ -154,19 +175,36 @@ fn inherit(models: &[(String, String, Class)], mut own: Vec<Entry>) -> Vec<Entry
     own
 }
 
-pub fn models(project: &Project, root: &str) -> Vec<Entry> {
-    models_in(project, root)
-        .into_iter()
+pub fn index_all(
+    project: &Project,
+    root: &str,
+) -> (Vec<Entry>, Vec<Entry>, Vec<Entry>, Vec<Entry>) {
+    let parsed = models_in(project, root);
+    let m = models_from(&parsed);
+    let r = relations_from(&parsed);
+    let s = scopes_from(&parsed);
+    let p = pivots_from(&parsed);
+    (m, r, s, p)
+}
+
+fn models_from(parsed: &[(String, String, Class)]) -> Vec<Entry> {
+    parsed
+        .iter()
         .map(|(path, text, class)| {
-            let lines = Lines::new(&text);
+            let lines = Lines::new(text);
             Entry::new(
                 class.name.clone(),
-                Some(format!("table {}", table_for(&class))),
-                &path,
-                lines.range(&text, class.start, class.end),
+                Some(format!("table {}", table_for(class))),
+                path,
+                lines.range(text, class.start, class.end),
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+pub fn models(project: &Project, root: &str) -> Vec<Entry> {
+    models_from(&models_in(project, root))
 }
 
 pub fn relation_of(body: &str) -> Option<(String, Option<String>)> {
@@ -195,10 +233,9 @@ pub fn relation_of(body: &str) -> Option<(String, Option<String>)> {
     None
 }
 
-pub fn relations(project: &Project, root: &str) -> Vec<Entry> {
-    let models = models_in(project, root);
+fn relations_from(models: &[(String, String, Class)]) -> Vec<Entry> {
     let mut out = Vec::new();
-    for (path, text, class) in &models {
+    for (path, text, class) in models {
         let lines = Lines::new(text);
         for m in class
             .methods
@@ -220,7 +257,12 @@ pub fn relations(project: &Project, root: &str) -> Vec<Entry> {
             ));
         }
     }
-    inherit(&models, out)
+    inherit(models, out)
+}
+
+#[cfg(test)]
+pub fn relations(project: &Project, root: &str) -> Vec<Entry> {
+    relations_from(&models_in(project, root))
 }
 
 const MANY: [&str; 3] = ["belongsToMany", "morphToMany", "morphedByMany"];
@@ -311,10 +353,10 @@ pub fn pivot_of(model: &str, body: &str) -> Option<(String, Vec<String>)> {
     Some((accessor, keys))
 }
 
-pub fn pivots(project: &Project, root: &str) -> Vec<Entry> {
+fn pivots_from(models: &[(String, String, Class)]) -> Vec<Entry> {
     let mut out = Vec::new();
-    for (path, text, class) in models_in(project, root) {
-        let lines = Lines::new(&text);
+    for (path, text, class) in models {
+        let lines = Lines::new(text);
         for m in class
             .methods
             .iter()
@@ -327,8 +369,8 @@ pub fn pivots(project: &Project, root: &str) -> Vec<Entry> {
                 out.push(Entry::new(
                     format!("{accessor}.{column}"),
                     Some(format!("pivot of {}::{}()", class.name, m.name)),
-                    &path,
-                    lines.range(&text, m.start, m.end),
+                    path,
+                    lines.range(text, m.start, m.end),
                 ));
             }
         }
@@ -336,10 +378,9 @@ pub fn pivots(project: &Project, root: &str) -> Vec<Entry> {
     out
 }
 
-pub fn scopes(project: &Project, root: &str) -> Vec<Entry> {
-    let models = models_in(project, root);
+fn scopes_from(models: &[(String, String, Class)]) -> Vec<Entry> {
     let mut out = Vec::new();
-    for (path, text, class) in &models {
+    for (path, text, class) in models {
         let lines = Lines::new(text);
         for m in &class.methods {
             let Some(rest) = m
@@ -370,7 +411,12 @@ pub fn scopes(project: &Project, root: &str) -> Vec<Entry> {
             ));
         }
     }
-    inherit(&models, out)
+    inherit(models, out)
+}
+
+#[cfg(test)]
+pub fn scopes(project: &Project, root: &str) -> Vec<Entry> {
+    scopes_from(&models_in(project, root))
 }
 
 #[cfg(test)]

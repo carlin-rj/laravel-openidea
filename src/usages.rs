@@ -54,9 +54,6 @@ fn normalize_root(dir: &str) -> String {
     dir
 }
 
-/// Narrow scan roots for one published config basename (lazy, on Ctrl+click).
-/// Returns the folder containing the package's `config/` / `Config/` dir so
-/// install-time indexing never walks `vendor/`.
 pub fn vendor_config_scan_roots(
     project: &openidea_plugin::Project,
     root: &str,

@@ -18,6 +18,20 @@ pub fn index(project: &Project, root: &str) -> Vec<Entry> {
             })
         })
         .collect();
+    for path in crate::modules::find_in_enabled(project, root, "Resources/views/**/*.php", 5000) {
+        let relative = rel(root, &path).replace('\\', "/");
+        let Some(key) = crate::modules::view_name(&relative) else {
+            continue;
+        };
+        out.push(Entry {
+            key,
+            detail: Some(relative),
+            location: Location {
+                path,
+                range: Range::default(),
+            },
+        });
+    }
     out.sort_by(|a, b| a.key.cmp(&b.key));
     out
 }

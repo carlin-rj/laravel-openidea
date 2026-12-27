@@ -50,7 +50,8 @@ pub struct Context {
     pub routes: Vec<RouteRef>,
     pub event_models: BTreeMap<String, Vec<String>>,
     pub cast_models: BTreeMap<String, Vec<String>>,
-    pub route_root_ns: Option<String>,
+    pub route_file: bool,
+    pub route_source: crate::index::routes::Source,
 }
 
 impl Context {
@@ -284,18 +285,12 @@ pub fn find(rel_path: &str, text: &str, ctx: &Context) -> Found {
     for (view, start, end) in &views {
         found.definitions.push((view_key(view), *start, *end));
     }
-    if rel_path.starts_with("routes/") || rel_path.contains("/Routes/") {
-        let is_module = !rel_path.starts_with("routes/");
-        let root_ns = ctx
-            .route_root_ns
-            .as_deref()
-            .unwrap_or(crate::index::routes::APP_CONTROLLERS);
-        for route in crate::index::parse_routes_with_root(text, root_ns) {
+    if ctx.route_file || crate::modules::is_route_file(&rel_path) {
+        for route in crate::index::parse_routes_in(text, &ctx.route_source) {
             if let Some((class, method)) = &route.action {
-                let name = if is_module {
-                    route.class_fqn.as_deref().unwrap_or(class)
-                } else {
-                    short(class)
+                let name = match route.class_fqn.as_deref() {
+                    Some(fqn) if fqn.contains('\\') && !fqn.starts_with("App\\") => fqn,
+                    _ => short(class),
                 };
                 let (start, end) = route.uri.unwrap_or((route.start, route.end));
                 found
@@ -337,8 +332,7 @@ pub fn find(rel_path: &str, text: &str, ctx: &Context) -> Found {
     }
     if !(rel_path.starts_with("app/")
         || rel_path.starts_with("database/")
-        || rel_path.starts_with("Modules/")
-        || rel_path.contains("/Http/Controllers/"))
+        || crate::modules::is_module_path(&rel_path))
     {
         return found;
     }
@@ -443,7 +437,7 @@ pub fn find(rel_path: &str, text: &str, ctx: &Context) -> Found {
         if let Some(model) = request_model(&name).filter(|m| ctx.is_model(m)) {
             models.insert(model.to_owned());
         }
-    } else if in_dir("app/Http/Controllers/") || rel_path.contains("/Http/Controllers/") {
+    } else if in_dir("app/Http/Controllers/") || crate::modules::is_controller(&rel_path) {
         if let Some(model) = stem(&name, "Controller").filter(|m| ctx.is_model(m)) {
             models.insert(model.to_owned());
         }
@@ -519,7 +513,7 @@ pub fn zone_of(rel_path: &str) -> &'static str {
     let rel_path = rel_path.trim_start_matches('/');
     if rel_path.starts_with("tests/") {
         "tests"
-    } else if rel_path.starts_with("routes/") || rel_path.contains("/Routes/") {
+    } else if crate::modules::is_route_file(rel_path) {
         "routes"
     } else if rel_path.starts_with("database/migrations/") {
         "migrations"
@@ -653,7 +647,8 @@ mod tests {
             cast_models: [("OrderStatus".to_owned(), vec!["Order".to_owned()])]
                 .into_iter()
                 .collect(),
-            route_root_ns: None,
+            route_file: false,
+            route_source: Default::default(),
         }
     }
 
@@ -798,7 +793,10 @@ mod tests {
 
         let routes = "<?php\nRoute::post('invoices/show', 'InvoiceController@show');\n";
         let ctx = Context {
-            route_root_ns: Some("Modules\\Billing\\Http\\Controllers".into()),
+            route_source: crate::index::routes::Source {
+                namespace: "Modules\\Billing\\Http\\Controllers".into(),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let found = find("Modules/Billing/Routes/api.php", routes, &ctx);

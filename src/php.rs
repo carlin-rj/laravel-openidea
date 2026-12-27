@@ -705,21 +705,32 @@ pub struct ArrayKey {
 }
 
 pub fn array_keys(tokens: &[Token]) -> Vec<ArrayKey> {
-    let mut stack: Vec<Option<String>> = Vec::new();
+    let mut stack: Vec<(Option<String>, char, bool)> = Vec::new();
     let mut pending: Option<String> = None;
     let mut out = Vec::new();
     for (i, t) in tokens.iter().enumerate() {
         match &t.kind {
-            Kind::Open(_) => stack.push(pending.take()),
+            Kind::Open(bracket) => {
+                let element = *bracket == '['
+                    && stack.last().is_some_and(|(_, parent, _)| *parent == '[')
+                    && i.checked_sub(1)
+                        .is_some_and(|k| matches!(tokens[k].kind, Kind::Comma | Kind::Open('[')));
+                let listed = element || stack.last().is_some_and(|(_, _, listed)| *listed);
+                stack.push((pending.take(), *bracket, listed));
+            }
             Kind::Close(_) => {
                 stack.pop();
             }
             Kind::Str { value: key, .. }
-                if tokens
-                    .get(i + 1)
-                    .is_some_and(|n| n.kind == Kind::DoubleArrow) =>
+                if !stack.last().is_some_and(|(_, _, listed)| *listed)
+                    && tokens
+                        .get(i + 1)
+                        .is_some_and(|n| n.kind == Kind::DoubleArrow) =>
             {
-                let mut path: Vec<&str> = stack.iter().flatten().map(String::as_str).collect();
+                let mut path: Vec<&str> = stack
+                    .iter()
+                    .filter_map(|(key, ..)| key.as_deref())
+                    .collect();
                 path.push(key);
                 let next = tokens.get(i + 2).map(|n| &n.kind);
                 let nested = matches!(next, Some(Kind::Open('[')))
