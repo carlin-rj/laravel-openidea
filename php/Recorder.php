@@ -42,6 +42,12 @@ final class Recorder
             if ($line === false) {
                 return;
             }
+            clearstatcache();
+            foreach ([$this->path, $this->path . '.1', dirname($this->path), dirname($this->path, 2)] as $part) {
+                if (is_link($part)) {
+                    return;
+                }
+            }
             if (is_file($this->path) && filesize($this->path) > self::MAX_BYTES) {
                 @rename($this->path, $this->path . '.1');
             }
@@ -50,8 +56,8 @@ final class Recorder
             if ($fresh && function_exists('posix_geteuid') && posix_geteuid() === 0) {
                 $owner = @fileowner(dirname($this->path));
                 if ($owner !== false) {
-                    @chown($this->path, $owner);
-                    @chgrp($this->path, (int) @filegroup(dirname($this->path)));
+                    @lchown($this->path, $owner);
+                    @lchgrp($this->path, (int) @filegroup(dirname($this->path)));
                 }
             }
         } catch (Throwable) {

@@ -6,12 +6,12 @@ $results = [];
 $base = getcwd();
 $env = null;
 $tmp = (string) ($input['tmp'] ?? '');
-if ($tmp !== '' && ! str_contains($tmp, '..') && ! str_starts_with($tmp, '/')) {
-    $tmp = $base . '/' . $tmp;
-    @mkdir($tmp, 0775, true);
-    if (is_dir($tmp)) {
+if ($tmp !== '') {
+    try {
+        $tmp = (new OpenIdeaFiles((string) $base))->folder($tmp);
         $env = getenv();
         $env['TMPDIR'] = $tmp;
+    } catch (RuntimeException) {
     }
 }
 
@@ -61,9 +61,9 @@ if ($env !== null && $uid !== false && function_exists('posix_geteuid') && posix
     $gid = @filegroup($base);
     $items = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($tmp, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::SELF_FIRST);
     foreach ([new SplFileInfo($tmp), ...$items] as $item) {
-        if ($item->getOwner() !== $uid) {
-            @chown($item->getPathname(), $uid);
-            @chgrp($item->getPathname(), $gid);
+        if (! $item->isLink() && $item->getOwner() !== $uid) {
+            @lchown($item->getPathname(), $uid);
+            @lchgrp($item->getPathname(), $gid);
         }
     }
 }

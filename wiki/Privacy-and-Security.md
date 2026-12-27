@@ -54,6 +54,8 @@ The scripts are embedded in the plugin and passed to `php -r` (long ones travel 
 
 The plugin keeps a few helper files in `storage/openidea`. Each script that creates the folder also writes `storage/openidea/.gitignore` containing `*`, so the whole folder stays out of git.
 
+The scripts that write these files, connect AI agents, hook the recorder or create a file for you stay inside the project. They refuse a file or folder that is a symbolic link or a Windows junction, at any level below the project folder, and replace files with a new one instead of writing into the old one, so nothing outside the project is changed. If `storage` or `vendor` is a link in your project, the features that write there don't work and the reason is in the IDE log. A project folder that is itself opened through a link works.
+
 | File | Written when | Removed when |
 | --- | --- | --- |
 | `ide-helpers.php` | `ideHelpers` is on (default) and the stub is missing or out of date, on activation and editor focus | You turn `ideHelpers` off |

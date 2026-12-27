@@ -87,6 +87,11 @@ jobs:
         run: for f in php/*.php tests/php/*.php; do php -l "$f"; done
       - name: Send request rollback
         run: php tests/php/request_test.php
+      - name: Writes don't follow links
+        run: |
+          php tests/php/links_test.php
+          sudo env CI=true "$(command -v php)" tests/php/links_test.php | tee root.txt
+          grep -q 'passed as root' root.txt
 
   hub:
     name: Hub script

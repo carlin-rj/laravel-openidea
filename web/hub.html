@@ -3298,6 +3298,7 @@ function renderAgents() {
     st.command ? el("code", { className: "cmdline", textContent: st.command }) : null,
     (st.configured || []).length ? el("div", { className: "chiplist" }, ...st.configured.map((f) => el("span", { textContent: f }))) : null,
     (st.guidelines || []).length ? el("p", { textContent: "Guidelines in " + st.guidelines.join(", ") }) : null,
+    (st.linked || []).length ? el("p", { textContent: "Left alone because they are links: " + st.linked.join(", ") }) : null,
     st.error ? el("div", { className: "insight bad" }, el("b", { textContent: "Error" }), el("span", { textContent: st.error })) : null,
     el("div", { className: "block-title", textContent: "Tools the agents get" }), level, tools,
     el("p", { style: "color:var(--openidea-fg-muted)", textContent: "Every call boots the app again, so agents see routes, models and config as they are now. Full access runs any PHP like Tinker does, so it can't be fenced in; and an agent with its own file tools can edit the project anyway. The level decides what this server offers, not what the agent could do by other means." }));

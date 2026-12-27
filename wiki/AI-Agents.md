@@ -36,7 +36,7 @@ The level is stored in `storage/openidea/mcp-access.json` as `{"level":"read"}` 
 - `tools/list` only returns the tools the level allows.
 - Calling a tool above the level fails with: `<tool> needs write access, and the user allowed read for this project. Only the user can change it, in OpenIDEA: Settings › Plugins › Laravel OpenIDEA › MCP access.`
 - When the access file or the server file changes between two requests, the server sends `notifications/tools/list_changed` before answering, so clients that support it refresh their list.
-- No tool installs, changes or removes the plugin, its files in `storage/openidea` or its settings. `format_code`, `run_phpstan` and `run_tests` refuse paths under `vendor`, `storage`, `bootstrap/cache`, `node_modules` and `.git`, absolute paths and paths with `..`.
+- No tool installs, changes or removes the plugin, its files in `storage/openidea` or its settings. `format_code`, `run_phpstan` and `run_tests` refuse paths under `vendor`, `storage`, `bootstrap/cache`, `node_modules` and `.git`, absolute paths, paths with `..` and paths that go through a symbolic link.
 
 Full access runs any PHP inside your app, like Tinker, so it can't be fenced in. And an agent with its own file and shell tools can edit the project regardless of this level: the level decides what this server offers, not what the agent can do by other means.
 

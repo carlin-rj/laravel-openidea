@@ -13,7 +13,7 @@ The plugin writes to OpenIDEA's log, tagged with its id (`pedro.laravel-openidea
 | warning or error | `code action "<title>":` | Resolving a code action you picked, such as a rename that found no usage |
 | error | `<tool> on save: no results for <file>: exit code …` | Tools on save produced no answer, with the exit code and the last lines of the output |
 | warning | `<tool> on save: failed on <file>: …` / `timed out after 15 seconds on <file>` | A tool on save that failed or ran out of time |
-| error or warning | `IDE helper sync:` / `MCP server sync:` / `hub tabs:` | A sync of `storage/openidea` that didn't take |
+| error or warning | `IDE helper sync:` / `MCP server sync:` / `hub tabs:` | A sync of `storage/openidea` that didn't take. *… is a link* means that file or folder is a symbolic link, which the plugin [doesn't write through](Privacy-and-Security.md) |
 | warning | `reading <path>:` | A file the index couldn't read |
 | warning | `index: <glob> matched N files or more, so only the first N were read` | A scan cut at its file limit |
 | warning | `index: indexing <kind> took N ms (M entries)` / `index: reading vendor/laravel/framework took N ms` | An index or the framework that took over two seconds |

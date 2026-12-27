@@ -84,6 +84,7 @@ cargo test
 cargo build --release --target wasm32-wasip2
 for f in php/*.php tests/php/*.php; do php -l "$f"; done
 php tests/php/request_test.php
+php tests/php/links_test.php
 ./scripts/package.sh          # builds the release zip in build/
 ```
 
@@ -94,6 +95,10 @@ php tests/php/request_test.php
 ### The Send request test
 
 `php tests/php/request_test.php` runs `php/request.php` against a fake app in `tests/php/request/` (stub kernel, request, response and connection over a real SQLite file in a temporary folder) and checks, with the transaction, the connection and the query listener made to fail one at a time, whether the route ran and whether its write was kept. Pass another copy of the script as the first argument to test it instead. It needs PHP with `pdo_sqlite`.
+
+### The links test
+
+`php tests/php/links_test.php` runs every action that writes files (`install.php`, `selection.php`, `create_file.php`, `tools.php` and the recorder) in a temporary project where the file, or each folder above it, links to a sentinel outside, and checks that the sentinel keeps its content, owner and permissions. CI runs it as a normal user and as root. Those scripts write through `php/files.php`, which is put in front of each one when the plugin is built.
 
 ### The MCP server test
 
@@ -149,7 +154,7 @@ The hub page posts JSON messages (`{"type": "section", "id": "routes"}`) through
 | Job | Steps |
 | --- | --- |
 | Rust (fmt, clippy, tests, wasm) | Sparse checkout of the SDK at `SDK_REF`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `package.sh`, `oiplugin.sh`, and the zip, `.oiplugin` and checksums as an artifact |
-| PHP scripts | `php -l` on every `php/*.php` and `tests/php/*.php` with PHP 8.3, and `tests/php/request_test.php` |
+| PHP scripts | `php -l` on every `php/*.php` and `tests/php/*.php` with PHP 8.3, `tests/php/request_test.php` and `tests/php/links_test.php` |
 | Hub script | Extracts the `<script>` of `web/hub.html` and runs `node --check` on it |
 
 `.github/workflows/release.yml` runs on a `v*` tag: it checks the tag matches `version` in `plugin.toml`, runs the tests, packages, signs the marketplace package with the `OPENIDEA_PUBLISHER_KEY` secret, takes the release notes from the tag's section of `CHANGELOG.md` and publishes the GitHub release. A second job, *Open the registry pull request*, then lists the version in the marketplace.

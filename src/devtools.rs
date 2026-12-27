@@ -5,12 +5,24 @@ use openidea_plugin::Project;
 use serde_json::{Value, json};
 
 pub const TINKER_PHP: &str = include_str!("../php/tinker.php");
-pub const INSTALL_PHP: &str = include_str!("../php/install.php");
+pub const INSTALL_PHP: &str = concat!(
+    include_str!("../php/files.php"),
+    include_str!("../php/install.php")
+);
 pub const RECORDER_PHP: &str = include_str!("../php/Recorder.php");
 pub const MCP_PHP: &str = include_str!("../php/mcp.php");
-pub const SELECTION_PHP: &str = include_str!("../php/selection.php");
-pub const CREATE_FILE_PHP: &str = include_str!("../php/create_file.php");
-pub const TOOLS_PHP: &str = include_str!("../php/tools.php");
+pub const SELECTION_PHP: &str = concat!(
+    include_str!("../php/files.php"),
+    include_str!("../php/selection.php")
+);
+pub const CREATE_FILE_PHP: &str = concat!(
+    include_str!("../php/files.php"),
+    include_str!("../php/create_file.php")
+);
+pub const TOOLS_PHP: &str = concat!(
+    include_str!("../php/files.php"),
+    include_str!("../php/tools.php")
+);
 pub const CACHE_PHP: &str = include_str!("../php/cache.php");
 const CACHE_MARKER: &str = "@@openidea-cache@@";
 

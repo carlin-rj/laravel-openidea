@@ -701,6 +701,13 @@ $inside = static function ($path) use ($base): string {
     if (! file_exists($base . '/' . $path)) {
         throw new InvalidArgumentException("$path does not exist");
     }
+    $walked = $base;
+    foreach (explode('/', $path) as $part) {
+        $walked .= '/' . $part;
+        if (is_link($walked)) {
+            throw new InvalidArgumentException("$path is outside what this tool may touch: it goes through a link");
+        }
+    }
     return $path;
 };
 
@@ -1081,15 +1088,15 @@ $sweep = static function (float $since) use ($base): void {
         return;
     }
     foreach (['app', 'bootstrap/cache', 'config', 'database', 'lang', 'resources', 'routes', 'tests', 'public', 'storage/framework', 'storage/logs'] as $dir) {
-        if (! is_dir($base . '/' . $dir)) {
+        if (! is_dir($base . '/' . $dir) || realpath($base . '/' . $dir) !== realpath($base) . '/' . $dir) {
             continue;
         }
         try {
             $items = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($base . '/' . $dir, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::SELF_FIRST);
             foreach ($items as $item) {
-                if ($item->getOwner() === 0 && $item->getCTime() >= (int) $since - 1) {
-                    @chown($item->getPathname(), $uid);
-                    @chgrp($item->getPathname(), $gid);
+                if (! $item->isLink() && $item->getOwner() === 0 && $item->getCTime() >= (int) $since - 1) {
+                    @lchown($item->getPathname(), $uid);
+                    @lchgrp($item->getPathname(), $gid);
                 }
             }
         } catch (Throwable) {

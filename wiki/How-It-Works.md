@@ -115,6 +115,7 @@ The plugin carries its PHP scripts inside the WebAssembly file and passes them t
 | `php/tinker.php` | Boots the app and runs code from the hub's Tinker, statement by statement, with the value, echo output, `dump()` calls, SQL queries and timing of each |
 | `php/Recorder.php` | The Live Audit recorder: a service provider that records requests, queries, events, jobs, cache, mail, HTTP client calls, gates, logs, exceptions and dumps to `storage/logs/openidea-audit.jsonl`, masking secrets and personal data |
 | `php/install.php` | Installs and removes the recorder and its `vendor/autoload.php` hook, writes the IDE helper stub and the hub tab files, connects and disconnects AI agents, syncs the MCP server files and clears the audit log |
+| `php/files.php` | How these scripts write files: inside the project, never through a link |
 | `php/mcp.php` | The `laravel-openidea` MCP server, copied to `storage/openidea/mcp.php` and started by your AI agent; every call boots the app again |
 | `php/cache.php` | Lists, reads, forgets and flushes cache keys for the hub's Cache section |
 | `php/schema.php` | Reads the live schema and pending migrations, the rows of a table (masked) and the `EXPLAIN` of a query for the hub's Database section and Live Audit |
