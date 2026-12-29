@@ -39,15 +39,25 @@ pub fn index(project: &Project, root: &str) -> Vec<Entry> {
         };
         out.extend(entries(name.replace('/', "."), &relative, &path, &text));
     }
+    let mut mod_info: std::collections::BTreeMap<String, crate::modules::ModuleConfigInfo> =
+        std::collections::BTreeMap::new();
     for path in crate::modules::find_in_enabled(project, root, "Config/**/*.php", 500) {
         let relative = rel(root, &path).replace('\\', "/");
-        let Some(prefix) = crate::modules::config_name(&relative) else {
+        let Some(place) = crate::modules::place(&relative) else {
+            continue;
+        };
+        let Some((module, stem)) = crate::keyrefs::module_config_parts(&relative) else {
             continue;
         };
         let Ok(text) = crate::project::read_listed(project, &path) else {
             continue;
         };
-        out.extend(entries(prefix, &relative, &path, &text));
+        let info = mod_info
+            .entry(place.root.to_owned())
+            .or_insert_with(|| crate::modules::config_info(project, place.root, module));
+        for prefix in crate::modules::config_prefixes_with(info, module, stem) {
+            out.extend(entries(prefix, &relative, &path, &text));
+        }
     }
     for name in FRAMEWORK_FILES {
         let relative = format!("{FRAMEWORK_DIR}{name}.php");
@@ -187,6 +197,76 @@ mod tests {
         );
         assert!(
             has("cors.paths", "vendor/laravel/framework/config/cors.php"),
+            "{keys:?}"
+        );
+    }
+
+    #[test]
+    fn indexes_module_config_files_for_v10_v11_alias_and_merge_config_from() {
+        let host = openidea_plugin::mock::MockHost::install();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^11.0"}}"#,
+        );
+        host.add_file(
+            "modules_statuses.json",
+            r#"{"Billing":true,"WorkOrder":true}"#,
+        );
+        host.add_file(
+            "Modules/Billing/Config/config.php",
+            "<?php\nreturn ['timeout' => 30];\n",
+        );
+        host.add_file(
+            "Modules/Billing/config/invoice.php",
+            "<?php\nreturn ['prefix' => 'INV'];\n",
+        );
+        host.add_file(
+            "Modules/WorkOrder/module.json",
+            r#"{"name":"WorkOrder","alias":"work_order"}"#,
+        );
+        host.add_file(
+            "Modules/WorkOrder/config/config.php",
+            "<?php\nreturn ['retry' => 3];\n",
+        );
+        host.add_file(
+            "Modules/WorkOrder/Config/express.php",
+            "<?php\nreturn ['url' => 'https://express.example.test'];\n",
+        );
+        host.add_file(
+            "Modules/WorkOrder/Providers/WorkOrderServiceProvider.php",
+            "<?php\nclass WorkOrderServiceProvider {\n    public function register() {\n        $this->mergeConfigFrom(module_path($this->moduleName, 'Config/express.php'), 'yc_express');\n    }\n}\n",
+        );
+        let project = openidea_plugin::host::projects().unwrap().remove(0);
+        let entries = index(&project, "/project");
+        let keys: Vec<(String, String)> = entries
+            .into_iter()
+            .map(|e| {
+                let file = e.location.path.trim_start_matches("/project/").to_owned();
+                (e.key, file)
+            })
+            .collect();
+        let has = |k: &str, f: &str| keys.contains(&(k.to_owned(), f.to_owned()));
+        assert!(
+            has("billing.timeout", "Modules/Billing/Config/config.php"),
+            "{keys:?}"
+        );
+        assert!(
+            has("work_order.retry", "Modules/WorkOrder/config/config.php"),
+            "{keys:?}"
+        );
+        assert!(
+            has("yc_express.url", "Modules/WorkOrder/Config/express.php"),
+            "{keys:?}"
+        );
+        assert!(
+            has("invoice.prefix", "Modules/Billing/config/invoice.php"),
+            "{keys:?}"
+        );
+        assert!(
+            has(
+                "billing.invoice.prefix",
+                "Modules/Billing/config/invoice.php"
+            ),
             "{keys:?}"
         );
     }
