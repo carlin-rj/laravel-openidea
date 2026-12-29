@@ -62,6 +62,7 @@ pub struct Store {
     pending: Vec<String>,
     extra_roots: Vec<String>,
     vendor_config_done: BTreeSet<String>,
+    module_config_done: BTreeSet<String>,
     usages: usages::Index,
     scans: BTreeMap<String, Scan>,
     file_symbols: BTreeMap<String, Vec<ProjectSymbol>>,
@@ -264,6 +265,7 @@ impl Store {
             self.pending_globs.clear();
             self.pending_mod_globs = false;
             self.core_listed.clear();
+            self.module_config_done.clear();
             return;
         }
         self.ensure_roots(project);
@@ -302,6 +304,34 @@ impl Store {
                     continue;
                 }
                 read += 1;
+                self.set_config_usages(&rel_path, &text);
+            }
+        }
+    }
+
+    /// Lazily index `config(...)` usages inside one module when jumping from a
+    /// key inside `Modules/{module}/Config/` or `config/` before background
+    /// scanning reaches `Modules/`.
+    pub fn ensure_module_config_usages(&mut self, project: &Project, root: &str, module: &str) {
+        if module.is_empty() || !self.module_config_done.insert(module.to_owned()) {
+            return;
+        }
+        let glob = format!("Modules/{module}/**/*.php");
+        for path in find(project, root, &glob, 500) {
+            let rel_path = rel(root, &path).replace('\\', "/");
+            let inner = rel_path
+                .strip_prefix(&format!("Modules/{module}/"))
+                .unwrap_or("");
+            if inner.starts_with("Config/")
+                || inner.starts_with("config/")
+                || inner.starts_with("Database/")
+                || inner.starts_with("database/")
+                || inner.starts_with("Tests/")
+                || inner.starts_with("tests/")
+            {
+                continue;
+            }
+            if let Ok(text) = read_listed(project, &path) {
                 self.set_config_usages(&rel_path, &text);
             }
         }

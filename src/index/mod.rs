@@ -221,9 +221,23 @@ impl RefKind {
         Self::ALL
             .into_iter()
             .filter(|kind| match kind {
-                Self::Config => has(&["config/"]) || statuses || (module && p.contains("/Config/")),
+                Self::Config => {
+                    has(&["config/"])
+                        || statuses
+                        || (module
+                            && (p.contains("/Config/")
+                                || p.contains("/config/")
+                                || p.ends_with("/module.json")
+                                || p.ends_with("ServiceProvider.php")))
+                }
                 k if k.config_prefix().is_some() => {
-                    has(&["config/"]) || statuses || (module && p.contains("/Config/"))
+                    has(&["config/"])
+                        || statuses
+                        || (module
+                            && (p.contains("/Config/")
+                                || p.contains("/config/")
+                                || p.ends_with("/module.json")
+                                || p.ends_with("ServiceProvider.php")))
                 }
                 Self::Route | Self::RouteAction => {
                     has(&[

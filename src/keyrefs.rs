@@ -70,9 +70,29 @@ pub fn array_definitions(key_prefix: &str, file: &str, text: &str) -> Vec<Found>
         .collect()
 }
 
+pub fn module_config_parts(rel_path: &str) -> Option<(&str, &str)> {
+    let rest = rel_path.strip_prefix("Modules/")?;
+    let (module, inner) = rest.split_once('/')?;
+    let file = inner
+        .strip_prefix("Config/")
+        .or_else(|| inner.strip_prefix("config/"))?;
+    let stem = file.strip_suffix(".php")?;
+    (!module.is_empty() && !stem.is_empty()).then_some((module, stem))
+}
+
 pub fn config_file(rel_path: &str) -> Option<String> {
-    let name = rel_path.strip_prefix("config/")?.strip_suffix(".php")?;
-    (!name.is_empty()).then(|| name.replace('/', "."))
+    if let Some(name) = rel_path
+        .strip_prefix("config/")
+        .and_then(|n| n.strip_suffix(".php"))
+    {
+        return (!name.is_empty()).then(|| name.replace('/', "."));
+    }
+    let (module, stem) = module_config_parts(rel_path)?;
+    Some(if stem == "config" {
+        module.to_ascii_lowercase()
+    } else {
+        stem.replace('/', ".")
+    })
 }
 
 pub fn translation_file(rel_path: &str) -> Option<String> {
@@ -193,6 +213,23 @@ mod tests {
             config_file("config/services/aws.php").as_deref(),
             Some("services.aws")
         );
+        assert_eq!(
+            config_file("Modules/Billing/Config/config.php").as_deref(),
+            Some("billing")
+        );
+        assert_eq!(
+            config_file("Modules/Billing/config/config.php").as_deref(),
+            Some("billing")
+        );
+        assert_eq!(
+            config_file("Modules/Billing/Config/invoice.php").as_deref(),
+            Some("invoice")
+        );
+        assert_eq!(
+            config_file("Modules/Billing/config/nested/tax.php").as_deref(),
+            Some("nested.tax")
+        );
+        assert_eq!(config_file("Modules/Billing/Services/Config.php"), None);
         assert_eq!(config_file("app/config.php"), None);
         assert_eq!(
             translation_file("lang/en/messages.php").as_deref(),

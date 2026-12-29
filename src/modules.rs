@@ -201,6 +201,220 @@ pub fn is_module_path(rel_path: &str) -> bool {
     rel_path.starts_with(&format!("{DEFAULT_ROOT}/"))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleConfigInfo {
+    pub module_lower: String,
+    pub explicit_merges: Vec<(String, String)>,
+}
+
+fn parse_module_lower(provider: &str) -> Option<String> {
+    for line in provider.lines() {
+        let trimmed = line.trim();
+        let rest = [
+            "protected string $moduleNameLower",
+            "protected $moduleNameLower",
+            "protected string $nameLower",
+            "protected $nameLower",
+        ]
+        .into_iter()
+        .find_map(|prefix| trimmed.strip_prefix(prefix));
+        let Some(rest) = rest else {
+            continue;
+        };
+        let Some(eq) = rest.find('=') else {
+            continue;
+        };
+        let value = rest[eq + 1..].trim().trim_end_matches(';').trim();
+        let quote = value.as_bytes().first().copied();
+        if matches!(quote, Some(b'\'') | Some(b'"')) {
+            let q = quote.unwrap() as char;
+            if let Some(inner) = value.strip_prefix(q).and_then(|s| s.strip_suffix(q))
+                && !inner.is_empty()
+            {
+                return Some(inner.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn parse_module_alias(project: &Project, module: &str) -> Option<String> {
+    let path = format!("{DEFAULT_ROOT}/{module}/module.json");
+    let text = project.read_file(&path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let alias = json.get("alias")?.as_str()?.trim();
+    (!alias.is_empty()).then(|| alias.to_owned())
+}
+
+fn stem_from_merge_arg(tokens: &[crate::php::Token]) -> Option<String> {
+    for tok in tokens {
+        let crate::php::Kind::Str { value, .. } = &tok.kind else {
+            continue;
+        };
+        let norm = value.replace('\\', "/");
+        let lower = norm.to_ascii_lowercase();
+        if let Some(pos) = lower.rfind("config/")
+            && let Some(stem) = norm[pos + "config/".len()..].strip_suffix(".php")
+            && !stem.is_empty()
+        {
+            return Some(stem.to_owned());
+        }
+        if let Some(stem) = norm.rsplit('/').next().and_then(|f| f.strip_suffix(".php"))
+            && !stem.is_empty()
+        {
+            return Some(stem.to_owned());
+        }
+    }
+    None
+}
+
+fn key_from_merge_arg(tokens: &[crate::php::Token], module_lower: &str) -> Option<String> {
+    use crate::php::Kind;
+    let mut out = String::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i].kind {
+            Kind::Str { value, .. } => {
+                out.push_str(value);
+                i += 1;
+            }
+            Kind::Var(v) if v == "this" => {
+                if tokens.get(i + 1).is_some_and(|t| t.kind == Kind::ObjectOp)
+                    && let Some(Kind::Ident(prop)) = tokens.get(i + 2).map(|t| &t.kind)
+                    && (prop == "moduleNameLower" || prop == "nameLower")
+                {
+                    out.push_str(module_lower);
+                    i += 3;
+                } else {
+                    return None;
+                }
+            }
+            Kind::Dot => {
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn parse_merge_config_calls(provider: &str, module_lower: &str) -> Vec<(String, String)> {
+    use crate::php::{Kind, tokenize};
+    if !provider.contains("mergeConfigFrom") {
+        return Vec::new();
+    }
+    let tokens = tokenize(provider, 0, provider.len());
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < tokens.len() {
+        let is_merge = matches!(&tokens[i].kind, Kind::Ident(n) if n.eq_ignore_ascii_case("mergeConfigFrom"))
+            && tokens[i + 1].kind == Kind::Open('(');
+        if !is_merge {
+            i += 1;
+            continue;
+        }
+        let open = i + 1;
+        let mut depth = 0usize;
+        let mut close = tokens.len();
+        let mut comma = None;
+        for (k, tok) in tokens.iter().enumerate().skip(open) {
+            match tok.kind {
+                Kind::Open(_) => depth += 1,
+                Kind::Close(_) => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close = k;
+                        break;
+                    }
+                }
+                Kind::Comma if depth == 1 && comma.is_none() => {
+                    comma = Some(k);
+                }
+                _ => {}
+            }
+        }
+        if let Some(comma_idx) = comma
+            && close > comma_idx
+        {
+            let arg0 = &tokens[open + 1..comma_idx];
+            let arg1 = &tokens[comma_idx + 1..close];
+            if let (Some(stem), Some(key)) = (
+                stem_from_merge_arg(arg0),
+                key_from_merge_arg(arg1, module_lower),
+            ) {
+                out.push((stem.to_ascii_lowercase(), key));
+            }
+        }
+        i = close.saturating_add(1);
+    }
+    out
+}
+
+pub fn config_info(project: &Project, module: &str) -> ModuleConfigInfo {
+    let provider_paths = [
+        format!("{DEFAULT_ROOT}/{module}/Providers/{module}ServiceProvider.php"),
+        format!("{DEFAULT_ROOT}/{module}/app/Providers/{module}ServiceProvider.php"),
+    ];
+    let mut providers = Vec::new();
+    let mut module_lower = None;
+    for path in provider_paths {
+        if let Ok(text) = project.read_file(&path) {
+            if module_lower.is_none() {
+                module_lower = parse_module_lower(&text);
+            }
+            providers.push(text);
+        }
+    }
+    let module_lower = module_lower
+        .or_else(|| parse_module_alias(project, module))
+        .unwrap_or_else(|| module.to_ascii_lowercase());
+    let mut explicit_merges = Vec::new();
+    for text in &providers {
+        explicit_merges.extend(parse_merge_config_calls(text, &module_lower));
+    }
+    ModuleConfigInfo {
+        module_lower,
+        explicit_merges,
+    }
+}
+
+pub fn config_prefixes_with(info: &ModuleConfigInfo, module: &str, stem: &str) -> Vec<String> {
+    let stem_lower = stem.to_ascii_lowercase();
+    let mut explicit = Vec::new();
+    for (s, key) in &info.explicit_merges {
+        if *s == stem_lower && !explicit.contains(key) {
+            explicit.push(key.clone());
+        }
+    }
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    if stem_lower == "config" {
+        let mut out = vec![info.module_lower.clone()];
+        let fallback = module.to_ascii_lowercase();
+        if fallback != info.module_lower {
+            out.push(fallback);
+        }
+        return out;
+    }
+    let dotted = stem.replace('/', ".");
+    let mut out = vec![dotted.clone()];
+    let prefixed = format!("{}.{dotted}", info.module_lower);
+    if dotted != info.module_lower && !dotted.starts_with(&format!("{}.", info.module_lower)) {
+        out.push(prefixed);
+    }
+    out
+}
+
+pub fn config_prefixes(project: &Project, rel_path: &str) -> Vec<String> {
+    if let Some((module, stem)) = crate::keyrefs::module_config_parts(rel_path) {
+        let info = config_info(project, module);
+        return config_prefixes_with(&info, module, stem);
+    }
+    crate::keyrefs::config_file(rel_path).into_iter().collect()
+}
+
 pub fn is_scanned_path(rel_path: &str) -> bool {
     let rel_path = rel_path.replace('\\', "/");
     let Some(rest) = rel_path.strip_prefix(&format!("{DEFAULT_ROOT}/")) else {

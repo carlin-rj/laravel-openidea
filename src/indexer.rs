@@ -553,8 +553,10 @@ impl Laravel {
         let is_route_file = own.starts_with("routes/") || own.contains("/Routes/");
         if is_route_file {
             definitions.extend(keyrefs::route_definitions(text));
-        } else if let Some(file) = keyrefs::config_file(own) {
-            definitions.extend(keyrefs::array_definitions(keyrefs::CONFIG, &file, text));
+        } else if keyrefs::config_file(own).is_some() {
+            for file in crate::modules::config_prefixes(project, own) {
+                definitions.extend(keyrefs::array_definitions(keyrefs::CONFIG, &file, text));
+            }
         } else if let Some(file) = keyrefs::translation_file(own) {
             definitions.extend(keyrefs::array_definitions(
                 keyrefs::TRANSLATION,
