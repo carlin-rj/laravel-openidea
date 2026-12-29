@@ -477,7 +477,7 @@ pub(crate) fn form_request_fields(
     class_name: &str,
 ) -> Option<Vec<crate::index::Entry>> {
     let fqn = resolve_class_fqn(caller_text, class_name)?;
-    let project_map = project_psr4(project);
+    let project_map = crate::modules::psr4(project, root);
     let (rel_path, src) = project_file_of(project, &project_map, &fqn)?;
 
     let mut queue = VecDeque::new();
@@ -674,7 +674,7 @@ pub(crate) fn collect_model_columns(
     relation_names: &BTreeSet<String>,
     seed: Option<(&str, &str)>,
 ) -> Vec<crate::index::Entry> {
-    let project_map = project_psr4(project);
+    let project_map = crate::modules::psr4(project, root);
     let root_fqn = fqn.trim_start_matches('\\').to_owned();
     let mut queue = VecDeque::new();
     let mut visited = BTreeSet::new();
@@ -768,7 +768,7 @@ pub(crate) fn collect_model_accessors(
     fqn: &str,
     seed: Option<(&str, &str)>,
 ) -> Vec<crate::index::Entry> {
-    let project_map = project_psr4(project);
+    let project_map = crate::modules::psr4(project, root);
     let root_fqn = fqn.trim_start_matches('\\').to_owned();
     let mut queue = VecDeque::new();
     let mut visited = BTreeSet::new();
@@ -893,7 +893,7 @@ pub(crate) fn collect_model_relations(
     root: &str,
     fqn: &str,
 ) -> Vec<(String, String, Option<String>, Location)> {
-    let project_map = project_psr4(project);
+    let project_map = crate::modules::psr4(project, root);
     let root_fqn = fqn.trim_start_matches('\\').to_owned();
     let mut queue = VecDeque::new();
     let mut visited = BTreeSet::new();
@@ -970,7 +970,7 @@ pub(crate) fn find_member_in_fqn(
     member: &str,
     stop_at_eloquent_base: bool,
 ) -> Option<Location> {
-    let project_map = project_psr4(project);
+    let project_map = crate::modules::psr4(project, root);
     let mut vendor_map: Option<Vec<(String, String)>> = None;
     let mut queue = VecDeque::new();
     let mut visited = BTreeSet::new();
@@ -1018,11 +1018,11 @@ pub(crate) fn find_member_in_fqn(
                 eloquent::model_accessors(&src)
                     .into_iter()
                     .find(|(n, _, _)| n == member)
-                    .and_then(|(_, _, off)| {
+                    .map(|(_, _, off)| {
                         let end = src[off..]
                             .find(|c: char| !(c.is_alphanumeric() || c == '_'))
                             .map_or(src.len(), |i| off + i);
-                        Some((off, end))
+                        (off, end)
                     })
             });
         if let Some((m_start, m_end)) = span {
@@ -1418,6 +1418,7 @@ fn assigned_container_class(tokens: &[Token], var_name: &str) -> Option<String> 
     found
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_property_type(
     project: &Project,
     fqn: &str,
@@ -1752,8 +1753,7 @@ fn method_return_type_in_source(text: &str, method_name: &str) -> Option<(String
                             }
                             b += 1;
                         }
-                        if let Some(doc_ret) =
-                            docblock_tag_value(text, tokens[i].start, "@return ")
+                        if let Some(doc_ret) = docblock_tag_value(text, tokens[i].start, "@return ")
                             && let Some((cls, many)) = pick_class_type(&doc_ret)
                             && (many || ret_start.is_none())
                         {
@@ -1767,8 +1767,7 @@ fn method_return_type_in_source(text: &str, method_name: &str) -> Option<(String
                                 return Some(found);
                             }
                         }
-                        if let Some(doc_ret) =
-                            docblock_tag_value(text, tokens[i].start, "@return ")
+                        if let Some(doc_ret) = docblock_tag_value(text, tokens[i].start, "@return ")
                             && let Some(found) = pick_class_type(&doc_ret)
                         {
                             return Some(found);
@@ -1787,6 +1786,22 @@ fn method_return_type_in_source(text: &str, method_name: &str) -> Option<(String
 pub(crate) fn resolve_class_fqn(text: &str, raw_class: &str) -> Option<String> {
     let (ns, imports) = indexer::imports(text);
     resolve_with_imports(text, raw_class, &ns, &imports)
+}
+
+fn project_psr4(project: &Project) -> Vec<(String, String)> {
+    let composer = project.read_file("composer.json").unwrap_or_default();
+    let mut map = casts::psr4(&composer);
+    if !map.iter().any(|(ns, _)| ns == "App\\") {
+        map.push(("App\\".to_owned(), "app/".to_owned()));
+    }
+    if (composer.contains("nwidart/laravel-modules")
+        || project.exists("modules_statuses.json").unwrap_or(false))
+        && !map.iter().any(|(ns, _)| ns == "Modules\\")
+    {
+        map.push(("Modules\\".to_owned(), "Modules/".to_owned()));
+    }
+    map.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+    map
 }
 
 fn vendor_psr4(project: &Project) -> Vec<(String, String)> {
