@@ -51,18 +51,18 @@ pub fn payload(command: &str, args: &[String], level: &str) -> String {
 }
 
 impl Laravel {
-    pub(crate) fn sync_mcp(&mut self, project: &Project) {
+    pub(crate) fn sync_mcp(&mut self, project: &Project) -> bool {
         let Ok(root) = project.root() else {
-            return;
+            return false;
         };
         let level = access_setting();
         let read = |f: &str| project.read_file(f).ok();
         if up_to_date(&read, level) != Some(false) {
-            return;
+            return false;
         }
         let attempt = format!("{level}:{}", devtools::MCP_PHP.len());
         if self.mcp_synced.get(&root) == Some(&attempt) {
-            return;
+            return false;
         }
         self.mcp_synced.insert(root.clone(), attempt);
         let mode = runner::detect(project);
@@ -88,6 +88,7 @@ impl Laravel {
             }
             Err(e) => audit::failed("MCP server sync", &e),
         }
+        true
     }
 }
 

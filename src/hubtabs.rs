@@ -187,7 +187,12 @@ impl Laravel {
         ]);
         match runner::run(project, &mode, &run, Some(&wanted)) {
             Ok(out) if out.status == Some(0) => {
-                self.hub_synced.remove(&root);
+                if project
+                    .read_file(INDEX)
+                    .is_ok_and(|current| current == wanted)
+                {
+                    self.hub_synced.remove(&root);
+                }
                 Ok(())
             }
             Ok(out) => {

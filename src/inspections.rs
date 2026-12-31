@@ -35,6 +35,37 @@ fn setting(name: &str) -> bool {
     host::setting_bool(name).unwrap_or(true)
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn inspection_settings() -> (Enabled, bool, u8) {
+    let enabled = Enabled {
+        columns: setting("unknownColumnInspection"),
+        env: setting("envCallInspection"),
+        fillable: setting("fillableInspection"),
+        n_plus_one: setting("nPlusOneInspection"),
+        duplicate_keys: setting("duplicateKeyInspection"),
+        enum_values: setting("enumValueInspection"),
+        security: setting("securityInspection"),
+    };
+    let upgrade = setting("upgradeInspection");
+    let mask = u8::from(enabled.columns)
+        | (u8::from(enabled.env) << 1)
+        | (u8::from(enabled.fillable) << 2)
+        | (u8::from(enabled.n_plus_one) << 3)
+        | (u8::from(enabled.duplicate_keys) << 4)
+        | (u8::from(enabled.enum_values) << 5)
+        | (u8::from(enabled.security) << 6)
+        | (u8::from(upgrade) << 7);
+    (enabled, upgrade, mask)
+}
+
 impl Laravel {
     pub(crate) fn cached_facts(&mut self, project: &Project, root: &str) -> std::rc::Rc<Parts> {
         if let Some(facts) = self.facts_cache.get(root) {
@@ -50,36 +81,36 @@ impl Laravel {
     }
 
     fn check_facts(&mut self, project: &Project, root: &str) -> Parts {
-        let relations: Vec<(String, String)> = self
-            .cache
-            .get(RefKind::Relation, project, root)
-            .iter()
-            .filter_map(|e| {
-                e.key
-                    .split_once('.')
-                    .map(|(m, r)| (m.to_owned(), r.to_owned()))
-            })
-            .collect();
-        let psr4 = crate::casts::psr4(&project.read_file("composer.json").unwrap_or_default());
-        let models = self
-            .cache
-            .get(RefKind::Model, project, root)
+        let mut relations_by_model: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for e in self.cache.get(RefKind::Relation, project, root).iter() {
+            if let Some((m, r)) = e.key.split_once('.') {
+                relations_by_model
+                    .entry(m.to_owned())
+                    .or_default()
+                    .push(r.to_owned());
+            }
+        }
+        let psr4 = self.psr4(project, root);
+        let model_entries = self.cache.get(RefKind::Model, project, root);
+        let model_sources = self.cache.model_sources(root);
+        let mut enum_cache = crate::enums::EnumCache::new();
+        let models = model_entries
             .iter()
             .filter_map(|e| {
                 let table = e.detail.as_deref()?.strip_prefix("table ")?.to_owned();
-                let source =
-                    crate::project::read_listed(project, &e.location.path).unwrap_or_default();
+                let source = model_sources
+                    .as_ref()
+                    .and_then(|s| s.get(&e.location.path).cloned())
+                    .or_else(|| crate::project::read_listed(project, &e.location.path).ok())
+                    .unwrap_or_default();
+                let relations = relations_by_model.get(&e.key).cloned().unwrap_or_default();
                 Some(ModelFacts {
                     name: e.key.clone(),
                     table,
                     path: e.location.path.clone(),
-                    enums: crate::enums::of_model(project, &psr4, &source),
+                    enums: crate::enums::of_model_cached(project, &psr4, &source, &mut enum_cache),
                     source,
-                    relations: relations
-                        .iter()
-                        .filter(|(m, _)| *m == e.key)
-                        .map(|(_, r)| r.clone())
-                        .collect(),
+                    relations,
                 })
             })
             .collect();
@@ -92,21 +123,103 @@ impl Laravel {
                     .insert(c.to_owned());
             }
         }
-        let mut sources: BTreeMap<String, String> = BTreeMap::new();
+        let mut sources: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let config_env = self
             .cache
             .get(RefKind::Config, project, root)
             .iter()
             .filter_map(|e| {
-                let source = sources.entry(e.location.path.clone()).or_insert_with(|| {
-                    crate::project::read_listed(project, &e.location.path).unwrap_or_default()
+                if let Some(detail) = e.detail.as_deref()
+                    && let Some(k) = env_key(detail)
+                {
+                    return Some((e.key.clone(), k));
+                }
+                if e.location.range == openidea_plugin::Range::default() {
+                    return None;
+                }
+                let lines = sources.entry(e.location.path.clone()).or_insert_with(|| {
+                    crate::project::read_listed(project, &e.location.path)
+                        .unwrap_or_default()
+                        .lines()
+                        .map(str::to_owned)
+                        .collect()
                 });
-                let line = source.lines().nth(e.location.range.start.line as usize)?;
-                let value = line.split_once("=>").map_or(line, |(_, v)| v);
+                let line = lines.get(e.location.range.start.line as usize)?;
+                let value = line.split_once("=>").map_or(line.as_str(), |(_, v)| v);
                 env_key(value).map(|k| (e.key.clone(), k))
             })
             .collect();
         (models, columns, config_env)
+    }
+
+    pub(crate) fn cached_findings(
+        &mut self,
+        project: &Project,
+        root: &str,
+        path: &str,
+        text: &str,
+    ) -> std::rc::Rc<Vec<Finding>> {
+        if !path.ends_with(".php") || path.ends_with(".blade.php") {
+            return std::rc::Rc::new(self.findings(project, root, path, text));
+        }
+        let (enabled, upgrade, mask) = inspection_settings();
+        if mask == 0 {
+            return std::rc::Rc::new(Vec::new());
+        }
+        let len = text.len();
+        let hash = fnv1a_64(text.as_bytes());
+        if let Some((c_len, c_hash, c_mask, cached)) = self.findings_cache.get(path)
+            && *c_len == len
+            && *c_hash == hash
+            && *c_mask == mask
+        {
+            return cached.clone();
+        }
+        let computed =
+            std::rc::Rc::new(self.findings_php(project, root, path, text, enabled, upgrade));
+        if self.findings_cache.len() >= 16 {
+            self.findings_cache.clear();
+        }
+        self.findings_cache
+            .insert(path.to_owned(), (len, hash, mask, computed.clone()));
+        computed
+    }
+
+    fn findings_php(
+        &mut self,
+        project: &Project,
+        root: &str,
+        path: &str,
+        text: &str,
+        enabled: Enabled,
+        upgrade: bool,
+    ) -> Vec<Finding> {
+        let facts = self.cached_facts(project, root);
+        let (models, columns, config_env) = &*facts;
+        let rel = crate::project::rel(root, path).replace('\\', "/");
+        let mut out = checks::php(
+            text,
+            &Facts {
+                path,
+                rel_path: &rel,
+                models,
+                columns,
+                config_env,
+                enabled,
+            },
+        );
+        if upgrade && let Some(installed) = self.installed_major(project, root) {
+            let composer = if installed == 12 {
+                project.read_file("composer.json").unwrap_or_default()
+            } else {
+                String::new()
+            };
+            out.extend(crate::upgrade::findings(
+                text, path, &rel, &composer, installed,
+            ));
+            out.sort_by_key(|f| (f.start, f.end));
+        }
+        out
     }
 
     pub(crate) fn findings(
@@ -135,54 +248,11 @@ impl Laravel {
         if !path.ends_with(".php") {
             return Vec::new();
         }
-        let enabled = Enabled {
-            columns: setting("unknownColumnInspection"),
-            env: setting("envCallInspection"),
-            fillable: setting("fillableInspection"),
-            n_plus_one: setting("nPlusOneInspection"),
-            duplicate_keys: setting("duplicateKeyInspection"),
-            enum_values: setting("enumValueInspection"),
-            security: setting("securityInspection"),
-        };
-        if !(enabled.columns
-            || enabled.env
-            || enabled.fillable
-            || enabled.n_plus_one
-            || enabled.duplicate_keys
-            || enabled.enum_values
-            || enabled.security
-            || setting("upgradeInspection"))
-        {
+        let (enabled, upgrade, mask) = inspection_settings();
+        if mask == 0 {
             return Vec::new();
         }
-        let facts = self.cached_facts(project, root);
-        let (models, columns, config_env) = &*facts;
-        let rel = crate::project::rel(root, path).replace('\\', "/");
-        let mut out = checks::php(
-            text,
-            &Facts {
-                path,
-                rel_path: &rel,
-                models,
-                columns,
-                config_env,
-                enabled,
-            },
-        );
-        if setting("upgradeInspection")
-            && let Some(installed) = self.installed_major(project, root)
-        {
-            let composer = if installed == 12 {
-                project.read_file("composer.json").unwrap_or_default()
-            } else {
-                String::new()
-            };
-            out.extend(crate::upgrade::findings(
-                text, path, &rel, &composer, installed,
-            ));
-            out.sort_by_key(|f| (f.start, f.end));
-        }
-        out
+        self.findings_php(project, root, path, text, enabled, upgrade)
     }
 
     pub(crate) fn installed_major(&mut self, project: &Project, root: &str) -> Option<u32> {

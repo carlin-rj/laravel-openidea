@@ -68,12 +68,12 @@ The plugin spreads its work to stay inside these limits:
 
 | When | What runs | Budget |
 | --- | --- | --- |
-| First contact with a project (any feature, a file opened, the hub) | Read the framework and start the indexes, as the background task *Indexing the Laravel project* | About 250 ms; an index that has started is finished first |
-| A file opened or an editor focused, while anything is still missing | Continue the indexes, then the project files | Slices of about 250 ms, then 120 ms of file reading |
-| After each batch of events | Rebuild what the changes invalidated, then publish diagnostics | About 250 ms for the whole batch |
-| Gutter markers of an open file | Read a few more project files | 15 ms |
+| First contact with a project (any feature, a file opened, the hub) | Read the framework and start the indexes, as the background task *Indexing the Laravel project* | Defer heavy work until needed; `activate()` only registers subscriptions and status |
+| A file opened or an editor focused, while anything is still missing | Continue the indexes, then list and read project files incrementally | Slices of about 25 ms, then 15 ms of file reading |
+| After each batch of events | Rebuild what the changes invalidated, then publish diagnostics (reusing cached findings per file) | About 25 ms for the whole batch |
+| Gutter markers of an open file | Use already-indexed data without scanning project files | No extra scan per request |
 | A hub section built from code | Read more project files; the section is sent again until all are read | 350 ms each time |
-| *Laravel: Refresh Index* | Rebuild everything, then reread the project files | 1.2 seconds in total, the rest in the background |
+| *Laravel: Refresh Index* | Rebuild everything, then reread the project files | 350 ms per slice, the rest in the background |
 
 Since 0.15.0 a large project, or a second Laravel window, no longer restarts the plugin: the first indexing runs as a background task, which OpenIDEA lets run past the five-second limit, and later refreshes run in slices. Reading the framework takes about 2 seconds on a large project (it used to take about 4).
 

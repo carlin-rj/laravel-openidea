@@ -338,8 +338,7 @@ impl Laravel {
                 }
             }
         }
-        let is_route_file =
-            !own.ends_with(".blade.php") && self.route_files(project, root).holds(&own);
+        let is_route_file = !own.ends_with(".blade.php") && self.is_route_file(project, root, &own);
         if is_route_file
             && openidea_plugin::host::setting_bool("missingControllerMethodInspection")
                 .unwrap_or(true)
@@ -365,7 +364,7 @@ impl Laravel {
         path: &str,
         text: &str,
     ) -> Vec<Missing> {
-        let psr4 = crate::modules::psr4(project, root);
+        let psr4 = self.psr4(project, root);
         let read = |p: &str| project.read_file(p).ok();
         let own = rel(root, path).replace('\\', "/");
         let source = self.route_files(project, root).source(&own);
@@ -381,8 +380,7 @@ impl Laravel {
     ) -> Option<CreateRef> {
         let own = rel(root, &doc.path).replace('\\', "/");
         let blade = own.ends_with(".blade.php");
-        let is_route_file =
-            !own.ends_with(".blade.php") && self.route_files(project, root).holds(&own);
+        let is_route_file = !own.ends_with(".blade.php") && self.is_route_file(project, root, &own);
         if is_route_file {
             return self
                 .controller_gaps(project, root, &doc.path, &doc.text)

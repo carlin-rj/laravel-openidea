@@ -52,6 +52,10 @@ pub fn scanned(rel_path: &str) -> bool {
 #[derive(Default)]
 pub struct Store {
     listed: bool,
+    globs_prepared: bool,
+    pending_globs: Vec<String>,
+    pending_mod_globs: bool,
+    core_listed: Vec<String>,
     roots_loaded: bool,
     module_roots: Vec<String>,
     pending: Vec<String>,
@@ -94,39 +98,73 @@ impl Store {
         self.listed && self.pending.is_empty()
     }
 
-    fn list(&mut self, project: &Project, root: &str) {
-        self.roots_loaded = false;
-        self.ensure_roots(project, root);
-        let mut globs: Vec<String> = GLOBS.iter().map(|g| (*g).to_owned()).collect();
-        for dir in &self.extra_roots {
-            globs.push(format!("{dir}**/*.php"));
+    fn list_step(
+        &mut self,
+        project: &Project,
+        root: &str,
+        started: Instant,
+        budget: Duration,
+    ) -> bool {
+        if !self.globs_prepared {
+            self.roots_loaded = false;
+            self.ensure_roots(project, root);
+            let mut globs: Vec<String> = GLOBS.iter().map(|g| (*g).to_owned()).collect();
+            for dir in &self.extra_roots {
+                globs.push(format!("{dir}**/*.php"));
+            }
+            globs.sort();
+            globs.dedup();
+            globs.reverse();
+            self.pending_globs = globs;
+            self.pending_mod_globs = !self.module_roots.is_empty();
+            self.core_listed.clear();
+            self.globs_prepared = true;
         }
-        globs.sort();
-        globs.dedup();
-        let mut core: Vec<String> = globs
-            .iter()
-            .flat_map(|glob| find(project, root, glob, LIMIT))
-            .map(|p| rel(root, &p).replace('\\', "/"))
-            .filter(|r| !r.starts_with("bootstrap/cache/") && !modules::is_module_path(r))
-            .collect();
-        core.sort();
-        core.dedup();
-        core.reverse();
+        while let Some(glob) = self.pending_globs.pop() {
+            for path in find(project, root, &glob, LIMIT) {
+                let r = rel(root, &path).replace('\\', "/");
+                if !r.starts_with("bootstrap/cache/") && !modules::is_module_path(&r) {
+                    self.core_listed.push(r);
+                }
+            }
+            if !budget.is_zero() && started.elapsed() >= budget {
+                return false;
+            }
+        }
+        if self.pending_mod_globs {
+            let mut core = std::mem::take(&mut self.core_listed);
+            core.sort();
+            core.dedup();
+            core.reverse();
 
-        let mut mod_paths: Vec<String> = modules::find_in_enabled(project, root, "**/*.php", LIMIT)
-            .into_iter()
-            .map(|p| rel(root, &p).replace('\\', "/"))
-            .collect();
-        mod_paths.sort();
-        mod_paths.dedup();
-        let (mut mod_priority, mut mod_rest): (Vec<String>, Vec<String>) = mod_paths
-            .into_iter()
-            .partition(|p| is_priority_module_path(p));
-        mod_rest.reverse();
-        mod_priority.reverse();
+            let mut mod_paths: Vec<String> =
+                modules::find_in_enabled(project, root, "**/*.php", LIMIT)
+                    .into_iter()
+                    .map(|p| rel(root, &p).replace('\\', "/"))
+                    .collect();
+            mod_paths.sort();
+            mod_paths.dedup();
+            let (mut mod_priority, mut mod_rest): (Vec<String>, Vec<String>) = mod_paths
+                .into_iter()
+                .partition(|p| is_priority_module_path(p));
+            mod_rest.reverse();
+            mod_priority.reverse();
 
-        self.pending = [mod_rest, mod_priority, core].concat();
-        self.listed = true;
+            self.pending = [mod_rest, mod_priority, core].concat();
+            self.pending_mod_globs = false;
+            self.listed = true;
+            if !budget.is_zero() && started.elapsed() >= budget {
+                return false;
+            }
+        } else {
+            let mut core = std::mem::take(&mut self.core_listed);
+            core.sort();
+            core.dedup();
+            core.reverse();
+            self.pending = core;
+            self.listed = true;
+        }
+        true
     }
 
     fn put(&mut self, rel_path: &str, text: Option<&str>) {
@@ -154,9 +192,14 @@ impl Store {
 
     pub fn advance(&mut self, project: &Project, root: &str, budget: Duration) -> bool {
         let started = Instant::now();
-        if !self.listed {
-            self.list(project, root);
+        if !self.listed && !self.list_step(project, root, started, budget) {
+            return false;
         }
+        let max_bytes = if budget <= Duration::from_millis(30) {
+            120_000
+        } else {
+            MAX_SLICE_BYTES
+        };
         let mut bytes = 0usize;
         while let Some(rel_path) = self.pending.pop() {
             let text = read_listed(project, &crate::project::join(root, &rel_path)).ok();
@@ -164,7 +207,7 @@ impl Store {
                 bytes += t.len();
             }
             self.put(&rel_path, text.as_deref());
-            if started.elapsed() >= budget || (!budget.is_zero() && bytes >= MAX_SLICE_BYTES) {
+            if started.elapsed() >= budget || (!budget.is_zero() && bytes >= max_bytes) {
                 break;
             }
         }

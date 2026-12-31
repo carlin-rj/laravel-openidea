@@ -108,24 +108,61 @@ pub fn route_definitions(text: &str, source: &Source) -> Vec<Hint> {
     out
 }
 
+#[cfg(test)]
 pub fn usages(
     text: &str,
     blade: bool,
     scope: &refs::Scope,
     mut label: impl FnMut(RefKind, &str) -> Option<(String, Option<String>)>,
 ) -> Vec<Hint> {
+    collect_usages(text, blade, scope, 0, text.len(), true, true, true)
+        .into_iter()
+        .filter_map(|(kind, key, at)| {
+            let (text, tooltip) = label(kind, &key)?;
+            Some(Hint {
+                at,
+                label: shorten(&text),
+                tooltip,
+            })
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn collect_usages(
+    text: &str,
+    blade: bool,
+    scope: &refs::Scope,
+    vis_start: usize,
+    vis_end: usize,
+    routes_on: bool,
+    config_on: bool,
+    trans_on: bool,
+) -> Vec<(RefKind, String, usize)> {
+    let vis_start = vis_start.min(text.len());
+    let vis_end = vis_end.min(text.len());
+    if vis_start >= vis_end || !(routes_on || config_on || trans_on) {
+        return Vec::new();
+    }
+    let slice = &text[vis_start..vis_end];
+    if !slice.contains('\'') && !slice.contains('"') {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for arg in php::args_in(text, blade) {
-        if !arg.closed || arg.concat || arg.is_key {
+        if arg.end < vis_start || arg.start > vis_end || !arg.closed || arg.concat || arg.is_key {
             continue;
         }
         let segs = refs::segments(&arg, scope);
         let [seg] = segs.as_slice() else { continue };
         let Want::Kind(kind) = seg.want else { continue };
-        if !matches!(
-            kind,
-            RefKind::Route | RefKind::Config | RefKind::Translation
-        ) {
+        let enabled = match kind {
+            RefKind::Route => routes_on,
+            RefKind::Config => config_on,
+            RefKind::Translation => trans_on,
+            _ => false,
+        };
+        if !enabled {
             continue;
         }
         if seg.start != 0 || seg.end != arg.value.len() || !refs::checkable(kind, &arg.value) {
@@ -135,14 +172,7 @@ pub fn usages(
         if !matches!(text.as_bytes().get(quote), Some(b'\'' | b'"')) {
             continue;
         }
-        let Some((text, tooltip)) = label(kind, &arg.value) else {
-            continue;
-        };
-        out.push(Hint {
-            at: quote + 1,
-            label: shorten(&text),
-            tooltip,
-        });
+        out.push((kind, arg.value, quote + 1));
     }
     out
 }

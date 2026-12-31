@@ -279,12 +279,22 @@ fn spellings(suffix: &str) -> Vec<String> {
 }
 
 pub fn find_in_enabled(project: &Project, root: &str, suffix: &str, limit: u32) -> Vec<String> {
+    find_many_in_enabled(project, root, &[suffix], limit)
+}
+
+pub fn find_many_in_enabled(
+    project: &Project,
+    root: &str,
+    suffixes: &[&str],
+    limit: u32,
+) -> Vec<String> {
     let (dir, names) = enabled(project, root);
     if names.is_empty() {
         return Vec::new();
     }
-    let mut out: Vec<String> = spellings(suffix)
+    let mut out: Vec<String> = suffixes
         .iter()
+        .flat_map(|suffix| spellings(suffix))
         .flat_map(|suffix| {
             let glob = if suffix.starts_with("**") {
                 format!("{dir}/{suffix}")

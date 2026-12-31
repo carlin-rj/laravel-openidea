@@ -270,11 +270,14 @@ pub fn stub(user_model: &str) -> String {
 }
 
 impl Laravel {
-    pub(crate) fn sync_helpers(&mut self, project: &Project) {
+    pub(crate) fn sync_helpers(&mut self, project: &Project) -> bool {
         let Ok(root) = project.root() else {
-            return;
+            return false;
         };
         let enabled = host::setting_bool("ideHelpers").unwrap_or(true);
+        if self.helpers_synced.get(&root) == Some(&enabled) {
+            return false;
+        }
         let current = project.read_file(STUB_PATH).ok();
         let wanted = if enabled {
             stub(&user_model(
@@ -283,13 +286,10 @@ impl Laravel {
         } else {
             String::new()
         };
+        self.helpers_synced.insert(root.clone(), enabled);
         if current.as_deref().unwrap_or("") == wanted {
-            return;
+            return false;
         }
-        if self.helpers_synced.get(&root) == Some(&wanted) {
-            return;
-        }
-        self.helpers_synced.insert(root.clone(), wanted.clone());
         let mode = runner::detect(project);
         let _task = host::begin_task("Laravel: updating the IDE helper stubs", false);
         let run = mode.php_args(&[
@@ -311,6 +311,7 @@ impl Laravel {
             }
             Err(e) => audit::failed("IDE helper sync", &e),
         }
+        true
     }
 
     pub(crate) fn path_items(&mut self, project: &Project, root: &str, base: &str) -> Vec<Entry> {

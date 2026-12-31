@@ -8,7 +8,19 @@ use std::collections::{BTreeSet, VecDeque};
 
 const MAX_TYPE_HOPS: usize = 12;
 
+#[cfg(test)]
 pub fn definition(project: &Project, root: &str, text: &str, cursor: usize) -> Option<Location> {
+    let project_map = crate::modules::psr4(project, root);
+    definition_with_psr4(project, root, &project_map, text, cursor)
+}
+
+pub(crate) fn definition_with_psr4(
+    project: &Project,
+    root: &str,
+    project_map: &[(String, String)],
+    text: &str,
+    cursor: usize,
+) -> Option<Location> {
     let (start, end) = eloquent::word_span(text, cursor)?;
     let method = &text[start..end];
     if !text[end..].trim_start().starts_with('(') {
@@ -18,7 +30,6 @@ pub fn definition(project: &Project, root: &str, text: &str, cursor: usize) -> O
     let raw_class = receiver_class(text, arrow_start)?;
     let fqn = resolve_class_fqn(text, &raw_class)?;
 
-    let project_map = crate::modules::psr4(project, root);
     let mut vendor_map: Option<Vec<(String, String)>> = None;
 
     let mut queue = VecDeque::new();
@@ -30,7 +41,7 @@ pub fn definition(project: &Project, root: &str, text: &str, cursor: usize) -> O
         if visited.len() >= MAX_TYPE_HOPS || !visited.insert(clean.clone()) {
             continue;
         }
-        let Some((rel_path, src)) = read_class_file(project, &project_map, &mut vendor_map, &clean)
+        let Some((rel_path, src)) = read_class_file(project, project_map, &mut vendor_map, &clean)
         else {
             continue;
         };

@@ -175,16 +175,25 @@ fn inherit(models: &[(String, String, Class)], mut own: Vec<Entry>) -> Vec<Entry
     own
 }
 
-pub fn index_all(
-    project: &Project,
-    root: &str,
-) -> (Vec<Entry>, Vec<Entry>, Vec<Entry>, Vec<Entry>) {
+pub type ModelsIndex = (
+    Vec<Entry>,
+    Vec<Entry>,
+    Vec<Entry>,
+    Vec<Entry>,
+    std::collections::BTreeMap<String, String>,
+);
+
+pub fn index_all(project: &Project, root: &str) -> ModelsIndex {
     let parsed = models_in(project, root);
     let m = models_from(&parsed);
     let r = relations_from(&parsed);
     let s = scopes_from(&parsed);
     let p = pivots_from(&parsed);
-    (m, r, s, p)
+    let sources = parsed
+        .into_iter()
+        .map(|(path, text, _)| (path, text))
+        .collect();
+    (m, r, s, p, sources)
 }
 
 fn models_from(parsed: &[(String, String, Class)]) -> Vec<Entry> {

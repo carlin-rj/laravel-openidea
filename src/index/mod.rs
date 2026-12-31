@@ -315,10 +315,19 @@ impl Entry {
 pub struct Cache {
     built: BTreeMap<(String, RefKind), Rc<Vec<Entry>>>,
     frameworks: BTreeMap<String, Rc<Framework>>,
+    model_sources: BTreeMap<String, Rc<BTreeMap<String, String>>>,
     pub locale: String,
 }
 
 impl Cache {
+    pub fn model_sources(&self, root: &str) -> Option<Rc<BTreeMap<String, String>>> {
+        self.model_sources.get(root).cloned()
+    }
+
+    pub fn model_source(&self, root: &str, path: &str) -> Option<String> {
+        self.model_sources.get(root)?.get(path).cloned()
+    }
+
     pub fn framework(&self, root: &str) -> Rc<Framework> {
         self.frameworks.get(root).cloned().unwrap_or_default()
     }
@@ -386,12 +395,37 @@ impl Cache {
                 _ => actions,
             };
         }
+        if matches!(kind, RefKind::Table | RefKind::Column) {
+            let started = Instant::now();
+            let (tables, columns) = database::index_all(project, root);
+            let took = started.elapsed().as_millis();
+            if took > SLOW_INDEX_MS {
+                crate::audit::warn(
+                    "index",
+                    format!(
+                        "indexing database schema took {took} ms ({} tables, {} columns)",
+                        tables.len(),
+                        columns.len()
+                    ),
+                );
+            }
+            let tables = Rc::new(tables);
+            let columns = Rc::new(columns);
+            self.built
+                .insert((root.to_owned(), RefKind::Table), tables.clone());
+            self.built
+                .insert((root.to_owned(), RefKind::Column), columns.clone());
+            return match kind {
+                RefKind::Table => tables,
+                _ => columns,
+            };
+        }
         if matches!(
             kind,
             RefKind::Model | RefKind::Relation | RefKind::Scope | RefKind::Pivot
         ) {
             let started = Instant::now();
-            let (m, r, s, p) = models::index_all(project, root);
+            let (m, r, s, p, sources) = models::index_all(project, root);
             let took = started.elapsed().as_millis();
             if took > SLOW_INDEX_MS {
                 crate::audit::warn(
@@ -403,6 +437,7 @@ impl Cache {
             let r = Rc::new(r);
             let s = Rc::new(s);
             let p = Rc::new(p);
+            self.model_sources.insert(root.to_owned(), Rc::new(sources));
             self.built
                 .insert((root.to_owned(), RefKind::Model), m.clone());
             self.built
@@ -489,6 +524,36 @@ impl Cache {
                 complete = false;
                 continue;
             }
+            if remaining < std::time::Duration::from_millis(200)
+                && matches!(
+                    kind,
+                    RefKind::Config
+                        | RefKind::Table
+                        | RefKind::Column
+                        | RefKind::Controller
+                        | RefKind::View
+                        | RefKind::Translation
+                        | RefKind::Ability
+                        | RefKind::RateLimiter
+                        | RefKind::Component
+                        | RefKind::Livewire
+                        | RefKind::InertiaPage
+                        | RefKind::Section
+                        | RefKind::Stack
+                        | RefKind::Asset
+                        | RefKind::OpenApi
+                        | RefKind::TokenAbility
+                        | RefKind::Channel
+                        | RefKind::Command
+                        | RefKind::Role
+                        | RefKind::Permission
+                        | RefKind::Directive
+                )
+                || (remaining < std::time::Duration::from_millis(200)
+                    && kind.config_prefix().is_some())
+            {
+                continue;
+            }
             self.get(kind, project, root);
         }
         complete
@@ -499,6 +564,9 @@ impl Cache {
             self.frameworks.remove(root);
         }
         let kinds = RefKind::affected_by(rel(root, path));
+        if kinds.contains(&RefKind::Model) {
+            self.model_sources.remove(root);
+        }
         for kind in &kinds {
             self.built.remove(&(root.to_owned(), *kind));
         }
@@ -514,6 +582,7 @@ impl Cache {
     pub fn clear(&mut self) {
         self.built.clear();
         self.frameworks.clear();
+        self.model_sources.clear();
     }
 }
 
@@ -547,8 +616,7 @@ fn build(kind: RefKind, project: &Project, root: &str, locale: &str) -> Vec<Entr
         RefKind::Translation => lang::index(project, root, locale),
         RefKind::Ability => auth::abilities(project, root),
         RefKind::RateLimiter => auth::rate_limiters(project, root),
-        RefKind::Table => database::tables(project, root),
-        RefKind::Column => database::columns(project, root),
+        RefKind::Table | RefKind::Column => Vec::new(),
         RefKind::Model | RefKind::Relation | RefKind::Scope | RefKind::Pivot => Vec::new(),
         RefKind::Controller => classes::controller_methods(project, root),
         RefKind::Component => blade::components(project, root),
