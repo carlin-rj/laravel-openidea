@@ -61,6 +61,132 @@ pub fn definition(project: &Project, root: &str, text: &str, cursor: usize) -> O
     None
 }
 
+pub(crate) fn form_request_fields(
+    project: &Project,
+    root: &str,
+    caller_text: &str,
+    class_name: &str,
+) -> Option<Vec<crate::index::Entry>> {
+    let fqn = resolve_class_fqn(caller_text, class_name)?;
+    let project_map = crate::modules::psr4(project, root);
+    let (rel_path, src) = casts::file_of(project, &project_map, &fqn)?;
+    if !is_form_request(project, &project_map, &fqn, &src) {
+        return None;
+    }
+    let (b_start, b_end) = method_body_span(&src, "rules")?;
+    let abs_path = project::join(root, &rel_path);
+    let lines = Lines::new(&src);
+    let tokens = tokenize(&src, b_start, b_end);
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for key in crate::php::array_keys(&tokens) {
+        let field = key.path.split('.').next().unwrap_or(&key.path);
+        if field.is_empty() || field == "*" || !seen.insert(field.to_owned()) {
+            continue;
+        }
+        out.push(crate::index::Entry::new(
+            field.to_owned(),
+            Some("validated · FormRequest".to_owned()),
+            &abs_path,
+            lines.range(&src, key.start, key.end),
+        ));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn is_form_request(
+    project: &Project,
+    project_map: &[(String, String)],
+    fqn: &str,
+    src: &str,
+) -> bool {
+    let mut queue = VecDeque::new();
+    let mut visited = BTreeSet::new();
+    queue.push_back((fqn.to_owned(), src.to_owned()));
+    while let Some((cur_fqn, cur_src)) = queue.pop_front() {
+        let clean = cur_fqn.trim_start_matches('\\').to_owned();
+        if visited.len() >= 4 || !visited.insert(clean.clone()) {
+            continue;
+        }
+        let parsed = parse_type(&cur_src);
+        let (ns, imports) = indexer::imports(&cur_src);
+        let ns = if ns.is_empty() {
+            clean
+                .rsplit_once('\\')
+                .map(|(n, _)| n.to_owned())
+                .unwrap_or_default()
+        } else {
+            ns
+        };
+        for parent in parsed.parents {
+            let parent_fqn = indexer::resolve(&parent, &ns, &imports);
+            let clean_parent = parent_fqn.trim_start_matches('\\');
+            if clean_parent.eq_ignore_ascii_case("Illuminate\\Foundation\\Http\\FormRequest") {
+                return true;
+            }
+            if let Some((_, p_src)) = casts::file_of(project, project_map, clean_parent) {
+                queue.push_back((clean_parent.to_owned(), p_src));
+            } else if clean_parent.rsplit('\\').next().unwrap_or(clean_parent) == "FormRequest" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn method_body_span(text: &str, target: &str) -> Option<(usize, usize)> {
+    let tokens = tokenize(text, 0, text.len());
+    let at = (0..tokens.len()).find(|&i| {
+        ident(&tokens, i).is_some_and(|s| s.eq_ignore_ascii_case("class"))
+            && !matches!(
+                i.checked_sub(1).map(|k| &tokens[k].kind),
+                Some(Kind::DoubleColon)
+            )
+            && !matches!(
+                i.checked_sub(1).map(|k| &tokens[k].kind),
+                Some(Kind::Ident(w)) if w.eq_ignore_ascii_case("new")
+            )
+            && ident(&tokens, i + 1).is_some()
+    })?;
+    let open = (at + 2..tokens.len()).find(|&k| tokens[k].kind == Kind::Open('{'))?;
+    let body_end = matching_close(&tokens, open);
+    let mut depth = 0usize;
+    let mut j = open;
+    while j < body_end {
+        match &tokens[j].kind {
+            Kind::Open(_) => depth += 1,
+            Kind::Close(_) => depth = depth.saturating_sub(1),
+            Kind::Ident(f) if depth == 1 && f.eq_ignore_ascii_case("function") => {
+                if let Some(name) = ident(&tokens, j + 1) {
+                    let mut b = j + 2;
+                    while b < body_end
+                        && !matches!(tokens[b].kind, Kind::Open('{') | Kind::Semicolon)
+                    {
+                        if tokens[b].kind == Kind::Open('(') {
+                            b = matching_close(&tokens, b);
+                        }
+                        b += 1;
+                    }
+                    if tokens.get(b).is_some_and(|t| t.kind == Kind::Open('{')) {
+                        let close = matching_close(&tokens, b);
+                        if name.eq_ignore_ascii_case(target) {
+                            let end = tokens.get(close).map_or(text.len(), |t| t.start);
+                            return Some((tokens[b].end, end));
+                        }
+                        j = close + 1;
+                        continue;
+                    }
+                    j = b + 1;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
 fn arrow_before(text: &str, start: usize) -> Option<usize> {
     let trimmed = text[..start].trim_end();
     trimmed

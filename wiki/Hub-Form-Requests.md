@@ -41,6 +41,7 @@ Artisan asks for the name in the terminal.
 - A click opens the file at the class name.
 - With no Form Request the section reads `Nothing found in this project yet.`
 - To turn an inline `$request->validate([…])` into a Form Request, see [Extract Form Request](Extract-Form-Request.md).
+- On a variable typed as a `FormRequest` subclass (including inside enabled [modules](Modules.md)), completion after `->` offers the deduplicated top-level rule keys from `rules()`, and Ctrl+click on `$request->field` jumps to the key in `rules()`.
 
 ## Settings and permissions
 
