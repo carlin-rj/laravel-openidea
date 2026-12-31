@@ -31,18 +31,19 @@ The plugin reads the current function (from the nearest `function` keyword befor
 
 | Code | `$x` is |
 | --- | --- |
-| A typed parameter: `function show(Order $order)`, `?Shop $shop` | the class of the type |
+| A typed parameter: `function show(Order $order)`, `?Shop $shop` | the class of the type (only inside parameter and `catch` lists) |
 | `$x = new Order(…)` | `Order` |
 | `$x = Order::create(…)` and any static chain whose last call is `find`, `findOrFail`, `findOrNew`, `first`, `firstOrFail`, `firstOrNew`, `firstOrCreate`, `firstWhere`, `sole`, `create`, `forceCreate`, `make`, `updateOrCreate`, `findSole`, `fresh` or `replicate` | one `Order` |
 | `$x = Order::where(…)->get()` and static chains ending in `get`, `all`, `paginate`, `simplePaginate`, `cursorPaginate`, `lazy`, `cursor`, `findMany` or `hydrate` | a collection of `Order` |
-| `$x = $order->user` (a property chain without calls) | the model at the end of the chain |
-| `foreach ($order->items as $item)`, `foreach ($list as $key => $row)` | one item of the collection |
+| `$x = $order->user`, `$x = $this->service->find(1)` | the model at the end of the chain, following typed properties and method return types in the project |
+| `$x = match (…) { … }`, `$x = tap($order, …)`, ternary / `??` expressions | the model from the matching branch or tapped value |
+| `foreach ($order->items as $item)`, `foreach (Order::get() as $row)` | one item of the collection |
 | `/** @var Order $x */` (or with a fully qualified name) | `Order`; a docblock wins over everything else |
 | `$this` in a model class | the model itself |
 | `auth()->user()`, `Auth::user()`, `$request->user()`, `request()->user()`, `$this->user()` | the `User` model |
 | An untyped closure parameter | see [Eloquent columns and relations](Eloquent-Columns-and-Relations.md#closures) |
 
-A static chain that ends with anything else, such as `$builder = Order::query()->where(…)`, gives no model to the variable. The type must be a model the plugin knows (a class under a `Models` folder in `app/`, see [Eloquent columns and relations](Eloquent-Columns-and-Relations.md#details)); `Request $request` and other non-model types are ignored.
+Anonymous functions (`function (...) {}`) only see their own parameters and variables captured with `use (...)`; arrow functions (`fn (...) => ...`) inherit outer variables except those shadowed by their own parameters. The type must be a model the plugin knows (classes under `app/Models/`, `app/Model/`, `app/Entities/`, any `app/**/Models/` folder, or enabled module `Models/` and `Entities/` folders; see [Eloquent columns and relations](Eloquent-Columns-and-Relations.md#details)); `Request $request` and plain classes such as `ViewModel` are ignored.
 
 ## What you see
 

@@ -72,7 +72,7 @@ The start of the chain is a model (a variable, `$this` in a model, `auth()->user
 | Query | `get`, `all`, `findMany` | Collection |
 | Query | `factory` | Factory |
 | Collection | `first`, `last`, `sole`, `find`, `firstWhere`, `pop`, `shift`, `random` | Model |
-| Collection | `filter`, `reject`, `where`, `whereIn`, `whereNotIn`, `whereNull`, `whereNotNull`, `sortBy`, `sortByDesc`, `values`, `unique`, `take`, `skip`, `slice`, `each`, `load`, `loadMissing`, `loadCount`, `fresh`, `except`, `only`, `diff`, `merge`, `concat`, `push`, `reverse`, `shuffle`, `when`, `unless`, `tap`, `makeHidden`, `makeVisible` | Collection |
+| Collection | `filter`, `reject`, `where`, `whereIn`, `whereNotIn`, `whereNull`, `whereNotNull`, `sortBy`, `sortByDesc`, `values`, `unique`, `take`, `skip`, `slice`, `each`, `load`, `loadMissing`, `loadCount`, `fresh`, `except`, `only`, `diff`, `merge`, `concat`, `push`, `reverse`, `shuffle`, `when`, `unless`, `tap`, `makeHidden`, `makeVisible`, `items` | Collection |
 | Collection | `toQuery` | Query |
 | Factory | `create`, `make`, `createOne`, `makeOne`, `createQuietly`, `createOneQuietly` | Model |
 | Factory | `createMany`, `makeMany`, `createManyQuietly` | Collection |

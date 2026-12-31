@@ -89,6 +89,8 @@ fn parent_of(class: &Class) -> Option<&str> {
 
 fn models_in(project: &Project, root: &str) -> Vec<(String, String, Class)> {
     let mut paths = find(project, root, "app/Models/**/*.php", 5000);
+    paths.extend(find(project, root, "app/Model/**/*.php", 5000));
+    paths.extend(find(project, root, "app/Entities/**/*.php", 5000));
     paths.extend(find(project, root, "app/**/Models/**/*.php", 5000));
     paths.extend(crate::modules::find_in_enabled(
         project,
@@ -207,7 +209,7 @@ pub fn models(project: &Project, root: &str) -> Vec<Entry> {
     models_from(&models_in(project, root))
 }
 
-pub fn relation_of(body: &str) -> Option<(String, Option<String>)> {
+pub fn relation_of_raw(body: &str) -> Option<(String, Option<String>)> {
     let tokens = tokenize(body, 0, body.len());
     for (i, t) in tokens.iter().enumerate() {
         let Kind::Ident(name) = &t.kind else { continue };
@@ -220,17 +222,19 @@ pub fn relation_of(body: &str) -> Option<(String, Option<String>)> {
             tokens.get(i + 2).map(|t| &t.kind),
             tokens.get(i + 3).map(|t| &t.kind),
         ) {
-            (Some(Kind::Ident(c)), Some(Kind::DoubleColon)) => {
-                Some(c.rsplit('\\').next().unwrap_or(c).to_owned())
-            }
-            (Some(Kind::Str { value, .. }), _) => {
-                Some(value.rsplit('\\').next().unwrap_or(value).to_owned())
-            }
+            (Some(Kind::Ident(c)), Some(Kind::DoubleColon)) => Some(c.clone()),
+            (Some(Kind::Str { value, .. }), _) => Some(value.clone()),
             _ => None,
         };
         return Some((name.clone(), target));
     }
     None
+}
+
+pub fn relation_of(body: &str) -> Option<(String, Option<String>)> {
+    let (name, target) = relation_of_raw(body)?;
+    let short = target.map(|t| t.rsplit('\\').next().unwrap_or(&t).to_owned());
+    Some((name, short))
 }
 
 fn relations_from(models: &[(String, String, Class)]) -> Vec<Entry> {

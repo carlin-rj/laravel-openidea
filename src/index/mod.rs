@@ -27,7 +27,7 @@ pub use classes::{Class, parse_class};
 
 const SLOW_INDEX_MS: u128 = 2000;
 const HEAVY_INDEX: std::time::Duration = std::time::Duration::from_millis(150);
-pub use models::{is_model, plural, relation_of, table_for};
+pub use models::{is_model, plural, relation_of, relation_of_raw, table_for};
 pub use routes::parse_in as parse_routes_in;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -257,12 +257,23 @@ impl RefKind {
                     has(&["app/"]) || statuses || module(&["providers/", "policies/"])
                 }
                 Self::Table | Self::Column => {
-                    has(&["database/migrations/", "app/Models/"])
+                    has(&[
+                        "database/migrations/",
+                        "app/Models/",
+                        "app/Model/",
+                        "app/Entities/",
+                    ]) || (p.starts_with("app/")
+                        && (p.contains("/Models/")
+                            || p.contains("/Model/")
+                            || p.contains("/Entities/")))
                         || statuses
                         || module(&["database/migrations/", "models/", "entities/"])
                 }
                 Self::Model | Self::Relation | Self::Scope | Self::Pivot => {
-                    (p.starts_with("app/") && p.contains("/Models/"))
+                    (p.starts_with("app/")
+                        && (p.contains("/Models/")
+                            || p.contains("/Model/")
+                            || p.contains("/Entities/")))
                         || statuses
                         || module(&["models/", "entities/"])
                 }

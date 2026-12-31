@@ -2,6 +2,10 @@
 
 All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+- Eloquent inference: improved model resolution across `app/Model/` and `app/Entities/` (with cache invalidation on save), relation chains (`createMany`, `createQuietly`, `insert`, `upsert`, variadic `select`/`addSelect`/`groupBy`, column arrays in `get`/`first`/`find`), `foreach` over query chains, `match`/`tap`/ternary/null-coalesce expressions, cross-method return types and class properties, accessors, and `withCount`/`withSum` virtual attributes. Preserved a single model identity (`short` name and FQN) so migration columns and relations stay intact after typed method calls. Fixed ternary `instanceof` and bitwise expressions being read as parameter types, isolated anonymous closure variables while shadowing arrow function parameters, and tightened `is_eloquent_class` so plain `*Model` subclasses are not treated as Eloquent models.
+
 ## 0.18.2
 
 - Security: the plugin no longer writes, deletes or changes the owner of files outside the project through symbolic links. A project whose `storage/openidea/ide-helpers.php`, or a folder above it, linked elsewhere had the linked file overwritten when it was opened. The IDE helper stub, the hub tab files, the MCP server files, the agent configuration and guidelines, the Live Audit recorder and its log, *Run Selection in Tinker* and the files the plugin creates now refuse links and replace files instead of writing into them.

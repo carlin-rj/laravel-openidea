@@ -433,6 +433,25 @@ const TAGS: [(&str, RefKind); 2] = [
     ("<livewire:", RefKind::Livewire),
 ];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModelRef {
+    short: String,
+    fqn: Option<String>,
+}
+
+impl ModelRef {
+    fn new(raw: &str) -> Self {
+        let clean = raw.trim_start_matches('\\');
+        let short = clean.rsplit('\\').next().unwrap_or(clean).to_owned();
+        let fqn = clean.contains('\\').then(|| clean.to_owned());
+        Self { short, fqn }
+    }
+
+    fn from_parts(short: String, fqn: Option<String>) -> Self {
+        Self { short, fqn }
+    }
+}
+
 impl Laravel {
     fn project_symbols(&mut self, root: &str) -> std::rc::Rc<Vec<hierarchy::ProjectSymbol>> {
         self.store(root).symbols()
@@ -1104,6 +1123,89 @@ impl Laravel {
         out
     }
 
+    fn model_source(
+        &mut self,
+        project: &Project,
+        root: &str,
+        caller_text: &str,
+        model: &ModelRef,
+    ) -> Option<(String, String, String)> {
+        if let Some(fqn) = &model.fqn
+            && let Some((rel, src)) = container::file_for_fqn(project, root, fqn)
+            && container::is_eloquent_class(project, root, fqn, &src)
+        {
+            return Some((fqn.clone(), project::join(root, &rel), src));
+        }
+        if let Some((fqn, rel, src)) =
+            container::resolve_project_model(project, root, caller_text, &model.short)
+        {
+            return Some((fqn, project::join(root, &rel), src));
+        }
+        let path = self
+            .cache
+            .get(RefKind::Model, project, root)
+            .iter()
+            .find(|e| e.key == model.short)?
+            .location
+            .path
+            .clone();
+        let src = crate::project::read_listed(project, &path).ok()?;
+        let (ns, _) = indexer::imports(&src);
+        let fqn = model.fqn.clone().unwrap_or_else(|| {
+            if ns.is_empty() {
+                model.short.clone()
+            } else {
+                format!("{ns}\\{}", model.short)
+            }
+        });
+        Some((fqn, path, src))
+    }
+
+    fn resolve_relation_step(
+        &mut self,
+        project: &Project,
+        root: &str,
+        caller_text: &str,
+        model: &ModelRef,
+        name: &str,
+    ) -> Option<(ModelRef, String)> {
+        if let Some(detail) = self
+            .cache
+            .get(RefKind::Relation, project, root)
+            .iter()
+            .find(|e| e.key == format!("{}.{name}", model.short))
+            .and_then(|e| e.detail.clone())
+        {
+            let kind = detail.split('(').next().unwrap_or(&detail).to_owned();
+            if let Some(target) = relation_target(Some(&detail)) {
+                let target_fqn = self
+                    .model_source(project, root, caller_text, model)
+                    .and_then(|(owner_fqn, _, src)| {
+                        container::relation_target_fqn(&src, &owner_fqn, name)
+                    });
+                return Some((ModelRef::from_parts(target, target_fqn), kind));
+            }
+        }
+        let (owner_fqn, abs_path, src) = self.model_source(project, root, caller_text, model)?;
+        let (_, kind, target_fqn, _) =
+            container::collect_model_relations(project, root, &owner_fqn, Some((&abs_path, &src)))
+                .into_iter()
+                .find(|(m, _, _, _)| m.eq_ignore_ascii_case(name))?;
+        Some((ModelRef::new(&target_fqn?), kind))
+    }
+
+    fn enclosing_model(&mut self, project: &Project, root: &str, text: &str) -> Option<ModelRef> {
+        let scope = scope_of(text);
+        let class = scope.class?;
+        if scope.model {
+            let fqn = container::resolve_class_fqn(text, &class).filter(|f| f.contains('\\'));
+            Some(ModelRef::from_parts(class, fqn))
+        } else {
+            let (fqn, _, _) = container::resolve_project_model(project, root, text, &class)?;
+            Some(ModelRef::from_parts(class, Some(fqn)))
+        }
+    }
+
     fn model_of(
         &mut self,
         project: &Project,
@@ -1112,7 +1214,7 @@ impl Laravel {
         base: &eloquent::Base,
         path: &[String],
         depth: u8,
-    ) -> Option<(String, bool)> {
+    ) -> Option<(ModelRef, bool)> {
         match self.chain_of(project, root, at, base, path, depth)? {
             (model, Shape::Model) => Some((model, false)),
             (model, Shape::Many) => Some((model, true)),
@@ -1128,7 +1230,7 @@ impl Laravel {
         base: &eloquent::Base,
         path: &[String],
         depth: u8,
-    ) -> Option<(String, Shape)> {
+    ) -> Option<(ModelRef, Shape)> {
         if depth > 4 {
             return None;
         }
@@ -1141,63 +1243,109 @@ impl Laravel {
         let (mut current, mut shape) = match base {
             eloquent::Base::This => {
                 let scope = scope_of(text);
-                (scope.class.filter(|_| scope.model)?, Shape::Model)
+                let class = scope.class?;
+                (ModelRef::new(&class), Shape::Model)
             }
-            eloquent::Base::AuthUser => ("User".to_owned(), Shape::Model),
+            eloquent::Base::AuthUser => (ModelRef::new("User"), Shape::Model),
             eloquent::Base::Static(class) => {
                 let class = if matches!(class.as_str(), "static" | "self") {
                     scope_of(text).class?
                 } else {
                     class.clone()
                 };
-                (class, Shape::Query)
+                (ModelRef::new(&class), Shape::Query)
             }
-            eloquent::Base::Var(var) => match eloquent::origin(text, cursor, var) {
-                Some(eloquent::Origin::Class { name, many }) => {
-                    (name, if many { Shape::Many } else { Shape::Model })
-                }
-                Some(eloquent::Origin::Chain {
-                    base,
-                    path,
-                    element,
-                }) => {
-                    let (model, many) =
-                        self.model_of(project, root, (text, cursor), &base, &path, depth + 1)?;
-                    if element && !many {
-                        return None;
-                    }
-                    (
+            eloquent::Base::Var(var) => {
+                let from_closure = eloquent::closure_param(text, cursor, var).and_then(|param| {
+                    let model = self.closure_model(project, root, text, &param, depth + 1)?;
+                    Some((
                         model,
-                        if many && !element {
-                            Shape::Many
+                        if param.builder {
+                            Shape::Query
                         } else {
                             Shape::Model
                         },
-                    )
+                    ))
+                });
+                if let Some(found) = from_closure {
+                    found
+                } else {
+                    match eloquent::origin(text, cursor, var)? {
+                        eloquent::Origin::Class { name, many } => (
+                            ModelRef::new(&name),
+                            if many { Shape::Many } else { Shape::Model },
+                        ),
+                        eloquent::Origin::Query { name } => (ModelRef::new(&name), Shape::Query),
+                        eloquent::Origin::Chain {
+                            base,
+                            path,
+                            element,
+                        } => {
+                            let (model, inner) = self.chain_of(
+                                project,
+                                root,
+                                (text, cursor),
+                                &base,
+                                &path,
+                                depth + 1,
+                            )?;
+                            match (element, inner) {
+                                (true, Shape::Many) => (model, Shape::Model),
+                                (true, _) => return None,
+                                (false, shape) => (model, shape),
+                            }
+                        }
+                    }
                 }
-                None => {
-                    let param =
-                        eloquent::closure_param(text, cursor, var).filter(|p| !p.builder)?;
-                    (
-                        self.closure_model(project, root, text, &param, depth + 1)?,
-                        Shape::Model,
-                    )
-                }
-            },
+            }
         };
-        if !models.contains(&current) {
+        let mut is_model = models.contains(&current.short)
+            || self.model_source(project, root, text, &current).is_some();
+        if !is_model && path.is_empty() {
             return None;
         }
-        let relations = self.cache.get(RefKind::Relation, project, root);
+        let mut cur_fqn = if !is_model {
+            current
+                .fqn
+                .clone()
+                .or_else(|| container::resolve_class_fqn(text, &current.short))?
+        } else {
+            String::new()
+        };
         let scopes = self.cache.get(RefKind::Scope, project, root);
         for step in path {
+            if !is_model {
+                let own_fqn = scope_of(text)
+                    .class
+                    .and_then(|c| container::resolve_class_fqn(text, &c));
+                let seed = (own_fqn.as_deref() == Some(cur_fqn.as_str())).then_some(text);
+                let (next_fqn, many) = if let Some(call) = step.strip_suffix("()") {
+                    container::resolve_method_return_type(project, root, &cur_fqn, call)?
+                } else {
+                    (
+                        container::resolve_property_type_seeded(
+                            project, root, &cur_fqn, step, seed,
+                        )?,
+                        false,
+                    )
+                };
+                let candidate = ModelRef::new(&next_fqn);
+                if models.contains(&candidate.short)
+                    || self.model_source(project, root, text, &candidate).is_some()
+                {
+                    current = candidate;
+                    shape = if many { Shape::Many } else { Shape::Model };
+                    is_model = true;
+                } else {
+                    cur_fqn = next_fqn;
+                }
+                continue;
+            }
             if let Some(call) = step.strip_suffix("()") {
                 let relation = (shape == Shape::Model)
                     .then(|| {
-                        relations
-                            .iter()
-                            .find(|e| e.key == format!("{current}.{call}"))
-                            .and_then(|e| relation_target(e.detail.as_deref()))
+                        self.resolve_relation_step(project, root, text, &current, call)
+                            .map(|(target, _)| target)
                     })
                     .flatten();
                 if let Some(target) = relation {
@@ -1206,7 +1354,9 @@ impl Laravel {
                     continue;
                 }
                 if shape != Shape::Many
-                    && scopes.iter().any(|e| e.key == format!("{current}.{call}"))
+                    && scopes
+                        .iter()
+                        .any(|e| e.key == format!("{}.{call}", current.short))
                 {
                     shape = Shape::Query;
                     continue;
@@ -1217,18 +1367,15 @@ impl Laravel {
             if shape != Shape::Model {
                 return None;
             }
-            let entry = relations
-                .iter()
-                .find(|e| e.key == format!("{current}.{step}"))?;
-            let detail = entry.detail.as_deref()?;
-            shape = if eloquent::is_many(detail.split('(').next().unwrap_or(detail)) {
+            let (target, kind) = self.resolve_relation_step(project, root, text, &current, step)?;
+            shape = if eloquent::is_many(&kind) {
                 Shape::Many
             } else {
                 Shape::Model
             };
-            current = relation_target(Some(detail))?;
+            current = target;
         }
-        Some((current, shape))
+        is_model.then_some((current, shape))
     }
 
     fn head_model(
@@ -1239,46 +1386,92 @@ impl Laravel {
         head: &str,
         steps: &[String],
         depth: u8,
-    ) -> Option<String> {
+    ) -> Option<ModelRef> {
         if depth > 4 {
             return None;
         }
         let mut current = match head.strip_prefix('$') {
             Some("this") => {
-                let scope = scope_of(text);
-                scope.class.filter(|_| scope.model)?
-            }
-            Some(var) => match self.model_of(
-                project,
-                root,
-                (text, cursor),
-                &eloquent::Base::Var(var.to_owned()),
-                &[],
-                depth + 1,
-            ) {
-                Some((model, _)) => model,
-                None => {
-                    let param = eloquent::closure_param(text, cursor, var)?;
-                    self.closure_model(project, root, text, &param, depth + 1)?
+                if let Some(m) = self.enclosing_model(project, root, text) {
+                    m
+                } else if !steps.is_empty() {
+                    ModelRef::new(&scope_of(text).class?)
+                } else {
+                    return None;
                 }
-            },
-            None => head.to_owned(),
+            }
+            Some(var) => {
+                if let Some((m, _)) = self.chain_of(
+                    project,
+                    root,
+                    (text, cursor),
+                    &eloquent::Base::Var(var.to_owned()),
+                    &[],
+                    depth + 1,
+                ) {
+                    m
+                } else if !steps.is_empty() {
+                    match eloquent::origin(text, cursor, var)? {
+                        eloquent::Origin::Class { name, .. } | eloquent::Origin::Query { name } => {
+                            ModelRef::new(&name)
+                        }
+                        eloquent::Origin::Chain { .. } => return None,
+                    }
+                } else {
+                    return None;
+                }
+            }
+            None if matches!(head, "self" | "static") => {
+                self.enclosing_model(project, root, text)?
+            }
+            None => ModelRef::new(head),
         };
-        let models = self.cache.get(RefKind::Model, project, root);
-        if !models.iter().any(|e| e.key == current) {
-            return None;
-        }
-        let relations = self.cache.get(RefKind::Relation, project, root);
-        for step in steps {
-            if let Some(entry) = relations
+        let is_model_ref = |this: &mut Self, model: &ModelRef| {
+            this.cache
+                .get(RefKind::Model, project, root)
                 .iter()
-                .find(|e| e.key == format!("{current}.{step}"))
-                && let Some(target) = relation_target(entry.detail.as_deref())
+                .any(|e| e.key == model.short)
+                || this.model_source(project, root, text, model).is_some()
+        };
+        let mut is_model = is_model_ref(self, &current);
+        let mut cur_fqn = if !is_model {
+            if steps.is_empty() {
+                return None;
+            }
+            current
+                .fqn
+                .clone()
+                .or_else(|| container::resolve_class_fqn(text, &current.short))?
+        } else {
+            String::new()
+        };
+        for step in steps {
+            if !is_model {
+                let own_fqn = scope_of(text)
+                    .class
+                    .and_then(|c| container::resolve_class_fqn(text, &c));
+                let seed = (own_fqn.as_deref() == Some(cur_fqn.as_str())).then_some(text);
+                let next_fqn = container::resolve_method_return_type(project, root, &cur_fqn, step)
+                    .map(|(f, _)| f)
+                    .or_else(|| {
+                        container::resolve_property_type_seeded(project, root, &cur_fqn, step, seed)
+                    })?;
+                let candidate = ModelRef::new(&next_fqn);
+                if is_model_ref(self, &candidate) {
+                    current = candidate;
+                    is_model = true;
+                } else {
+                    cur_fqn = next_fqn;
+                }
+                continue;
+            }
+            if let Some((target, _)) =
+                self.resolve_relation_step(project, root, text, &current, step)
             {
                 current = target;
             }
         }
-        Some(current)
+        is_model.then_some(current)
     }
 
     fn closure_model(
@@ -1288,7 +1481,7 @@ impl Laravel {
         text: &str,
         param: &eloquent::ClosureParam,
         depth: u8,
-    ) -> Option<String> {
+    ) -> Option<ModelRef> {
         let mut model = self.head_model(
             project,
             root,
@@ -1298,12 +1491,9 @@ impl Laravel {
             depth,
         )?;
         if let Some(related) = &param.related {
-            let relations = self.cache.get(RefKind::Relation, project, root);
             for step in related.split('.') {
-                let entry = relations
-                    .iter()
-                    .find(|e| e.key == format!("{model}.{step}"))?;
-                model = relation_target(entry.detail.as_deref())?;
+                let (target, _) = self.resolve_relation_step(project, root, text, &model, step)?;
+                model = target;
             }
         }
         Some(model)
@@ -1326,7 +1516,7 @@ impl Laravel {
         if let Some(model) =
             self.head_model(project, root, (text, arg.call_start), &head, &steps, 0)
         {
-            arg.head = Some(model);
+            arg.head = Some(model.short);
         }
     }
 
@@ -1361,7 +1551,7 @@ impl Laravel {
                 .cache
                 .get(RefKind::Relation, project, root)
                 .iter()
-                .find(|e| e.key == format!("{parent}.{name}"))
+                .find(|e| e.key == format!("{}.{name}", parent.short))
                 .and_then(|e| e.detail.clone())
             && let Some(target) = relation_target(Some(&detail))
         {
@@ -1378,7 +1568,7 @@ impl Laravel {
             && !column.ends_with("()")
             && let Some((model, false)) =
                 self.model_of(project, root, (&doc.text, cursor), &access.base, parents, 0)
-            && let Some(model_text) = self.model_text(project, root, &model)
+            && let Some(model_text) = self.model_text(project, root, &model.short)
             && let Some((path, text)) = casts::target_file(project, &model_text, column)
             && let Some(members) = objects::with_traits(project, (&path, &text), 0)
         {
@@ -1397,13 +1587,13 @@ impl Laravel {
                 let framework = self.cache.framework(root);
                 return Some(relations::method_items(
                     &relations::collection_methods(&framework),
-                    &model,
+                    &model.short,
                     typed,
                     replace,
                 ));
             }
             Shape::Query => {
-                let prefix = format!("{model}.");
+                let prefix = format!("{}.", model.short);
                 let scopes: Vec<(String, &str)> = self
                     .cache
                     .get(RefKind::Scope, project, root)
@@ -1411,40 +1601,47 @@ impl Laravel {
                     .filter_map(|e| e.key.strip_prefix(&prefix))
                     .map(|name| (name.to_owned(), "scope: Builder<{T}>"))
                     .collect();
-                let mut out = relations::method_items(&scopes, &model, typed, replace);
+                let mut out = relations::method_items(&scopes, &model.short, typed, replace);
                 for item in &mut out {
                     item.sort_text = item.sort_text.take().map(|s| format!("!{s}"));
                 }
                 let framework = self.cache.framework(root);
                 out.extend(relations::method_items(
                     &relations::query_methods(&framework),
-                    &model,
+                    &model.short,
                     typed,
                     replace,
                 ));
                 if access.path.is_empty()
                     && matches!(access.base, eloquent::Base::Static(_))
-                    && let Some(model_text) = self.model_text(project, root, &model)
-                    && factories::file(project, &model, &model_text).is_some()
+                    && let Some(model_text) = self.model_text(project, root, &model.short)
+                    && factories::file(project, &model.short, &model_text).is_some()
                 {
                     let factory = [("factory", "($count = null, $state = []): Factory<{T}>")];
-                    out.extend(relations::method_items(&factory, &model, typed, replace));
+                    out.extend(relations::method_items(
+                        &factory,
+                        &model.short,
+                        typed,
+                        replace,
+                    ));
                 }
                 return Some(out);
             }
             Shape::Factory => {
                 let framework = self.cache.framework(root);
-                let model_text = self.model_text(project, root, &model).unwrap_or_default();
-                let states = factories::file(project, &model, &model_text)
+                let model_text = self
+                    .model_text(project, root, &model.short)
+                    .unwrap_or_default();
+                let states = factories::file(project, &model.short, &model_text)
                     .map(|(_, text)| factories::states(&text))
                     .unwrap_or_default();
-                let mut out = relations::method_items(&states, &model, typed, replace);
+                let mut out = relations::method_items(&states, &model.short, typed, replace);
                 for item in &mut out {
                     item.sort_text = item.sort_text.take().map(|s| format!("!{s}"));
                 }
                 out.extend(relations::method_items(
                     &relations::factory_methods(&framework),
-                    &model,
+                    &model.short,
                     typed,
                     replace,
                 ));
@@ -1453,12 +1650,19 @@ impl Laravel {
             Shape::Model => {}
         }
         let mut out = Vec::new();
-        if let Some(table) = self.model_table(project, root, &model) {
-            let model_text = self.model_text(project, root, &model).unwrap_or_default();
+        let mut seen_cols: BTreeSet<String> = BTreeSet::new();
+        let model_src = self.model_source(project, root, &doc.text, &model);
+        let model_text = model_src
+            .as_ref()
+            .map(|(_, _, s)| s.clone())
+            .or_else(|| self.model_text(project, root, &model.short))
+            .unwrap_or_default();
+        if let Some(table) = self.model_table(project, root, &model.short) {
             let columns: Vec<Entry> = self
                 .prefixed(RefKind::Column, project, root, &table)
                 .into_iter()
                 .map(|e| {
+                    seen_cols.insert(e.key.to_ascii_lowercase());
                     let cast = casts::resolve(project, root, &model_text, &e.key);
                     match (cast, e.detail.as_deref()) {
                         (Some(c), Some(d)) => Entry {
@@ -1475,8 +1679,8 @@ impl Laravel {
                 .collect();
             out.extend(items(RefKind::Column, &columns, typed, replace));
         }
-        let relations: Vec<Entry> = self
-            .prefixed(RefKind::Relation, project, root, &model)
+        let mut relations: Vec<Entry> = self
+            .prefixed(RefKind::Relation, project, root, &model.short)
             .into_iter()
             .map(|e| {
                 let detail = e.detail.as_deref().map(|d| {
@@ -1489,6 +1693,64 @@ impl Laravel {
                 Entry { detail, ..e }
             })
             .collect();
+        let rel_names: BTreeSet<String> = relations
+            .iter()
+            .map(|e| e.key.to_ascii_lowercase())
+            .collect();
+        if let Some((owner_fqn, abs_path, src)) = &model_src {
+            let mut rel_seen = rel_names.clone();
+            for (rname, kind, target_fqn, loc) in
+                container::collect_model_relations(project, root, owner_fqn, Some((abs_path, src)))
+            {
+                if rel_seen.insert(rname.to_ascii_lowercase()) {
+                    let detail = match target_fqn {
+                        Some(t) => format!("{kind} → {}", t.rsplit('\\').next().unwrap_or(&t)),
+                        None => kind,
+                    };
+                    relations.push(Entry::new(rname, Some(detail), &loc.path, loc.range));
+                }
+            }
+            let extra_cols: Vec<Entry> = container::collect_model_columns(
+                project,
+                root,
+                owner_fqn,
+                &rel_seen,
+                Some((abs_path, src)),
+            )
+            .into_iter()
+            .filter(|e| seen_cols.insert(e.key.to_ascii_lowercase()))
+            .collect();
+            if !extra_cols.is_empty() {
+                out.extend(items(RefKind::Column, &extra_cols, typed, replace));
+            }
+            let accessors: Vec<Entry> =
+                container::collect_model_accessors(project, root, owner_fqn, Some((abs_path, src)))
+                    .into_iter()
+                    .filter(|e| seen_cols.insert(e.key.to_ascii_lowercase()))
+                    .collect();
+            if !accessors.is_empty() {
+                out.extend(items(RefKind::Column, &accessors, typed, replace));
+            }
+        }
+        if access.path.is_empty()
+            && let eloquent::Base::Var(var) = &access.base
+        {
+            let aggs: Vec<Entry> = eloquent::query_aggregates(&doc.text, cursor, var)
+                .into_iter()
+                .filter(|(name, _)| seen_cols.insert(name.to_ascii_lowercase()))
+                .map(|(name, rel)| {
+                    Entry::new(
+                        name,
+                        Some(format!("aggregate · {rel}")),
+                        "",
+                        Range::default(),
+                    )
+                })
+                .collect();
+            if !aggs.is_empty() {
+                out.extend(items(RefKind::Column, &aggs, typed, replace));
+            }
+        }
         out.extend(
             items(RefKind::Model, &relations, typed, replace)
                 .into_iter()
@@ -1765,13 +2027,16 @@ impl Laravel {
             }
             closures::Callee::Function { .. } => None,
         };
-        let fqn = found
-            .as_ref()
-            .and_then(|(model, _, _)| self.model_fqn(project, root, model));
+        let fqn = found.as_ref().and_then(|(model, _, _)| {
+            model
+                .fqn
+                .clone()
+                .or_else(|| self.model_fqn(project, root, &model.short))
+        });
         let receiver = found
             .as_ref()
             .map(|(model, shape, is_static)| closures::Receiver {
-                model,
+                model: &model.short,
                 model_fqn: fqn.as_deref(),
                 shape: *shape,
                 is_static: *is_static,
@@ -1907,7 +2172,7 @@ impl Laravel {
         } else if before.ends_with("->") {
             eloquent::access_at(text, cursor, true).and_then(|a| {
                 self.model_of(project, root, (text, cursor), &a.base, &a.path, 0)
-                    .map(|(m, _)| m)
+                    .map(|(m, _)| m.short)
             })
         } else {
             return None;
@@ -1958,7 +2223,7 @@ impl Laravel {
             .cache
             .get(RefKind::Relation, project, root)
             .iter()
-            .find(|e| e.key == format!("{model}.{word}"))
+            .find(|e| e.key == format!("{}.{word}", model.short))
             .cloned();
         if let Some(relation) = relation {
             let target = relation_target(relation.detail.as_deref())?;
@@ -1975,22 +2240,31 @@ impl Laravel {
                 found
             });
         }
-        if let Some(text) = self.model_text(project, root, &model)
+        if let Some(text) = self.model_text(project, root, &model.short)
             && let Some(location) =
                 casts::resolve(project, root, &text, &word).and_then(|t| t.location)
         {
             return Some(vec![location]);
         }
-        let table = self.model_table(project, root, &model)?;
-        let column = format!("{table}.{word}");
-        let found: Vec<Location> = self
-            .cache
-            .get(RefKind::Column, project, root)
-            .iter()
-            .filter(|e| e.key == column && !e.location.path.is_empty())
-            .map(|e| e.location.clone())
-            .collect();
-        (!found.is_empty()).then_some(found)
+        if let Some(table) = self.model_table(project, root, &model.short) {
+            let column = format!("{table}.{word}");
+            let found: Vec<Location> = self
+                .cache
+                .get(RefKind::Column, project, root)
+                .iter()
+                .filter(|e| e.key == column && !e.location.path.is_empty())
+                .map(|e| e.location.clone())
+                .collect();
+            if !found.is_empty() {
+                return Some(found);
+            }
+        }
+        if let Some((owner_fqn, _, _)) = self.model_source(project, root, &doc.text, &model)
+            && let Some(loc) = container::find_member_in_fqn(project, root, &owner_fqn, &word, true)
+        {
+            return Some(vec![loc]);
+        }
+        None
     }
 
     fn walk_relations(
@@ -7159,5 +7433,151 @@ return [
                 .iter()
                 .any(|a| a.key == "laravel-config#app.name")
         );
+    }
+
+    #[test]
+    fn cross_method_typed_return_preserves_migration_columns_and_relations() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "database/migrations/2024_01_01_create_orders_table.php",
+            "<?php\nSchema::create('orders', function (Blueprint $table) {\n    $table->id();\n    $table->decimal('order_total', 10, 2);\n});\n",
+        );
+        host.add_file(
+            "app/Models/OrderItem.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass OrderItem extends Model {}\n",
+        );
+        host.add_file(
+            "app/Models/Order.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nuse Illuminate\\Database\\Eloquent\\Relations\\HasMany;\nclass Order extends Model {\n    public function items(): HasMany {\n        return $this->hasMany(OrderItem::class);\n    }\n}\n",
+        );
+        host.add_file(
+            "app/Services/OrderService.php",
+            "<?php\nnamespace App\\Services;\nuse App\\Models\\Order;\nclass OrderService {\n    public function find(int $id): Order {\n        return Order::find($id);\n    }\n}\n",
+        );
+        let src = "<?php\nnamespace App\\Http\\Controllers;\nuse App\\Services\\OrderService;\nclass OrderController {\n    public function __construct(private OrderService $svc) {}\n    public function show(int $id) {\n        $o = $this->svc->find($id);\n        $o->order_total;\n        $o->\n    }\n}\n";
+        let d = doc("app/Http/Controllers/OrderController.php", src);
+        let mut plugin = Laravel::default();
+
+        let members = plugin.completion(&d, at(src, "$o->\n", 4), Some(">"));
+        let names = labels(&members);
+        assert!(names.contains(&"order_total"), "{names:?}");
+        let items_item = members.iter().find(|i| i.label == "items").unwrap();
+        assert!(
+            items_item
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("hasMany")),
+            "{items_item:?}"
+        );
+
+        let def = plugin.definition(&d, at(src, "->order_total", 4));
+        assert_eq!(def.len(), 1, "{def:?}");
+        assert_eq!(
+            def[0].path,
+            "/project/database/migrations/2024_01_01_create_orders_table.php"
+        );
+    }
+
+    #[test]
+    fn saving_entity_model_invalidates_renamed_relation() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Entities/Ledger.php",
+            "<?php\nnamespace App\\Entities;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass Ledger extends Model {\n    public function oldRel() { return $this->hasMany(Ledger::class); }\n}\n",
+        );
+        let src =
+            "<?php\nuse App\\Entities\\Ledger;\nfunction f(Ledger $ledger) {\n    $ledger->\n}\n";
+        let d = doc("app/X.php", src);
+        let mut plugin = Laravel::default();
+
+        let before_items = plugin.completion(&d, at(src, "$ledger->\n", 9), Some(">"));
+        let before = labels(&before_items);
+        assert!(before.contains(&"oldRel"), "{before:?}");
+
+        host.add_file(
+            "app/Entities/Ledger.php",
+            "<?php\nnamespace App\\Entities;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass Ledger extends Model {\n    public function newRel() { return $this->hasMany(Ledger::class); }\n}\n",
+        );
+        plugin.handle_events(
+            &[Event::FileSaved("/project/app/Entities/Ledger.php".into())],
+            &host.invocation(),
+        );
+        let after_items = plugin.completion(&d, at(src, "$ledger->\n", 9), Some(">"));
+        let after = labels(&after_items);
+        assert!(!after.contains(&"oldRel"), "{after:?}");
+        assert!(after.contains(&"newRel"), "{after:?}");
+    }
+
+    #[test]
+    fn plain_view_model_is_not_treated_as_eloquent() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/ViewModels/ViewModel.php",
+            "<?php\nnamespace App\\ViewModels;\nabstract class ViewModel {}\n",
+        );
+        host.add_file(
+            "app/ViewModels/OrderViewModel.php",
+            "<?php\nnamespace App\\ViewModels;\nclass OrderViewModel extends ViewModel {}\n",
+        );
+        let project = host.invocation().project().unwrap();
+        let src = "<?php\nnamespace App\\ViewModels;\nclass OrderViewModel extends ViewModel {}\n";
+        assert!(!container::is_eloquent_class(
+            &project,
+            "/project",
+            "App\\ViewModels\\OrderViewModel",
+            src
+        ));
+    }
+
+    #[test]
+    fn completes_relation_create_accessors_aggregates_match_and_tap() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "database/migrations/2024_01_01_create_work_order_details_table.php",
+            "<?php\nSchema::create('work_order_details', function (Blueprint $table) {\n    $table->id();\n    $table->string('content');\n});\n",
+        );
+        host.add_file(
+            "app/Models/WorkOrderDetail.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass WorkOrderDetail extends Model {\n    public function getFullTitleAttribute(): string { return ''; }\n}\n",
+        );
+        host.add_file(
+            "app/Models/WorkOrder.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nuse Illuminate\\Database\\Eloquent\\Relations\\HasMany;\nclass WorkOrder extends Model {\n    public function details(): HasMany {\n        return $this->hasMany(WorkOrderDetail::class);\n    }\n}\n",
+        );
+        let src = "<?php\nuse App\\Models\\WorkOrder;\nfunction f(WorkOrder $order, $flag) {\n    $order->details()->create(['content' => 'hi']);\n    $x = match ($flag) { true => WorkOrder::withCount('details')->first(), default => tap($order, fn () => null) };\n    $x->\n    $detail = $order->details()->first();\n    $detail->\n}\n";
+        let d = doc("app/X.php", src);
+        let mut plugin = Laravel::default();
+
+        let create_def = plugin.definition(&d, at(src, "'content'", 2));
+        assert_eq!(create_def.len(), 1, "{create_def:?}");
+        assert_eq!(
+            create_def[0].path,
+            "/project/database/migrations/2024_01_01_create_work_order_details_table.php"
+        );
+
+        let x_comp = plugin.completion(&d, at(src, "$x->\n", 4), Some(">"));
+        let x_items = labels(&x_comp);
+        assert!(x_items.contains(&"details"), "{x_items:?}");
+
+        let detail_comp = plugin.completion(&d, at(src, "$detail->\n", 9), Some(">"));
+        let detail_items = labels(&detail_comp);
+        assert!(detail_items.contains(&"content"), "{detail_items:?}");
+        assert!(detail_items.contains(&"full_title"), "{detail_items:?}");
     }
 }
