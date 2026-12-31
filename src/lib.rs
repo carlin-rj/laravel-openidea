@@ -1634,12 +1634,12 @@ impl Laravel {
             from <= cursor && cursor <= k.end
         })?;
         let module_root = modules::place(&own).map(|p| p.root);
-        if let Some(module_root) = module_root {
-            self.store(root)
-                .ensure_module_config_usages(project, root, module_root);
-        }
         if !self.usages_ready(root) {
-            self.read_project(project, root, std::time::Duration::from_millis(40));
+            if let Some(module_root) = module_root {
+                let prefix = format!("{module_root}/");
+                self.store(root).prioritize_prefix(project, root, &prefix);
+            }
+            self.read_project(project, root, std::time::Duration::from_millis(20));
         }
         if module_root.is_none() {
             let top = prefixes[0]
@@ -3428,7 +3428,11 @@ impl openidea_plugin::Plugin for Laravel {
                     {
                         self.remember_original(&root, path, &text, true);
                         let rel_path = project::rel(&root, path).replace('\\', "/");
-                        self.store(&root).set_config_usages(&rel_path, &text);
+                        let store = self.store(&root);
+                        store.ensure_roots(&project, &root);
+                        if store.tracks(&rel_path) {
+                            store.set_config_usages(&rel_path, &text);
+                        }
                     }
                     paths.insert(path.clone());
                 }
@@ -7224,7 +7228,6 @@ return [
             out
         };
 
-        // Forward jumps from usages to module Config files.
         let wo_doc = doc(
             "Modules/WorkOrder/Services/WorkOrderService.php",
             wo_service,
@@ -7243,7 +7246,6 @@ return [
             [("Modules/Billing/config/invoice.php".to_owned(), 2)]
         );
 
-        // Reverse jumps on a fresh cold plugin instance.
         let mut cold = Laravel::default();
         let wo_cfg_doc = doc("Modules/WorkOrder/Config/config.php", wo_config);
         assert_eq!(
@@ -7267,7 +7269,6 @@ return [
             [("app/Services/InvoiceService.php".to_owned(), 3)]
         );
 
-        // DocumentIndexer emits matching definition & reference edges for Find Usages.
         let cfg_edges = plugin.key_edges("/project/Modules/WorkOrder/Config/config.php", wo_config);
         assert!(
             cfg_edges
@@ -7306,6 +7307,64 @@ return [
                 .any(|a| a.key == "laravel-config#yc_express.url"),
             "{:?}",
             ref_edges.references
+        );
+    }
+
+    #[test]
+    fn disabled_module_file_open_does_not_record_stale_config_usages() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^11.0"}}"#,
+        );
+        host.add_file("modules_statuses.json", r#"{"Active":true,"Old":false}"#);
+        let app_cfg = "<?php\nreturn [\n    'name' => 'Shop',\n];\n";
+        host.add_file("config/app.php", app_cfg);
+        let old_svc = "<?php\nclass OldService {\n    public function name() {\n        return config('app.name');\n    }\n}\n";
+        host.add_file("Modules/Old/Services/OldService.php", old_svc);
+        let active_svc = "<?php\nclass ActiveService {\n    public function name() {\n        return config('app.name');\n    }\n}\n";
+        host.add_file("Modules/Active/Services/ActiveService.php", active_svc);
+
+        let mut plugin = Laravel::default();
+        plugin.handle_events(
+            &[
+                Event::FileOpened("/project/Modules/Old/Services/OldService.php".into()),
+                Event::FileOpened("/project/Modules/Active/Services/ActiveService.php".into()),
+            ],
+            &host.invocation(),
+        );
+        let cfg_doc = doc("config/app.php", app_cfg);
+        let paths = |locs: Vec<Location>| -> Vec<String> {
+            locs.into_iter()
+                .map(|l| l.path.trim_start_matches("/project/").to_owned())
+                .collect()
+        };
+        let found = paths(plugin.definition(&cfg_doc, at(app_cfg, "name", 1)));
+        assert!(
+            found.contains(&"Modules/Active/Services/ActiveService.php".to_owned()),
+            "{found:?}"
+        );
+        assert!(
+            !found.contains(&"Modules/Old/Services/OldService.php".to_owned()),
+            "{found:?}"
+        );
+
+        let updated = "<?php\nclass ActiveService {\n    public function name() {\n        return 'static';\n    }\n}\n";
+        host.add_file("Modules/Active/Services/ActiveService.php", updated);
+        plugin.handle_events(
+            &[Event::FileSaved(
+                "/project/Modules/Active/Services/ActiveService.php".into(),
+            )],
+            &host.invocation(),
+        );
+        let after = paths(plugin.definition(&cfg_doc, at(app_cfg, "name", 1)));
+        assert!(
+            !after.contains(&"Modules/Active/Services/ActiveService.php".to_owned()),
+            "{after:?}"
+        );
+        assert!(
+            !after.contains(&"Modules/Old/Services/OldService.php".to_owned()),
+            "{after:?}"
         );
     }
 }

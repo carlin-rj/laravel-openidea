@@ -71,16 +71,6 @@ pub fn array_definitions(key_prefix: &str, file: &str, text: &str) -> Vec<Found>
         .collect()
 }
 
-pub fn module_config_parts(rel_path: &str) -> Option<(&str, &str)> {
-    let place = crate::modules::place(rel_path)?;
-    let file = place
-        .inner
-        .strip_prefix("Config/")
-        .or_else(|| place.inner.strip_prefix("config/"))?;
-    let stem = file.strip_suffix(".php")?;
-    (!stem.is_empty()).then_some((place.name, stem))
-}
-
 pub fn config_file(rel_path: &str) -> Option<String> {
     if let Some(name) = crate::modules::config_name(rel_path) {
         return Some(name);

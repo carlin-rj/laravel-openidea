@@ -43,10 +43,7 @@ pub fn index(project: &Project, root: &str) -> Vec<Entry> {
         std::collections::BTreeMap::new();
     for path in crate::modules::find_in_enabled(project, root, "Config/**/*.php", 500) {
         let relative = rel(root, &path).replace('\\', "/");
-        let Some(place) = crate::modules::place(&relative) else {
-            continue;
-        };
-        let Some((module, stem)) = crate::keyrefs::module_config_parts(&relative) else {
+        let Some((place, classic, stem)) = crate::modules::config_file_parts(&relative) else {
             continue;
         };
         let Ok(text) = crate::project::read_listed(project, &path) else {
@@ -54,8 +51,8 @@ pub fn index(project: &Project, root: &str) -> Vec<Entry> {
         };
         let info = mod_info
             .entry(place.root.to_owned())
-            .or_insert_with(|| crate::modules::config_info(project, place.root, module));
-        for prefix in crate::modules::config_prefixes_with(info, module, stem) {
+            .or_insert_with(|| crate::modules::config_info(project, place.root, place.name));
+        for prefix in crate::modules::config_prefixes_with(info, classic, stem) {
             out.extend(entries(prefix, &relative, &path, &text));
         }
     }
@@ -212,13 +209,22 @@ mod tests {
             "modules_statuses.json",
             r#"{"Billing":true,"WorkOrder":true}"#,
         );
+        host.add_file("config/app.php", "<?php\nreturn ['name' => 'App'];\n");
         host.add_file(
             "Modules/Billing/Config/config.php",
             "<?php\nreturn ['timeout' => 30];\n",
         );
         host.add_file(
+            "Modules/Billing/Config/taxes.php",
+            "<?php\nreturn ['vat' => 20];\n",
+        );
+        host.add_file(
             "Modules/Billing/config/invoice.php",
             "<?php\nreturn ['prefix' => 'INV'];\n",
+        );
+        host.add_file(
+            "Modules/Billing/config/app.php",
+            "<?php\nreturn ['only_module' => 1];\n",
         );
         host.add_file(
             "Modules/WorkOrder/module.json",
@@ -259,7 +265,7 @@ mod tests {
             "{keys:?}"
         );
         assert!(
-            has("invoice.prefix", "Modules/Billing/config/invoice.php"),
+            !has("invoice.prefix", "Modules/Billing/config/invoice.php"),
             "{keys:?}"
         );
         assert!(
@@ -267,6 +273,22 @@ mod tests {
                 "billing.invoice.prefix",
                 "Modules/Billing/config/invoice.php"
             ),
+            "{keys:?}"
+        );
+        assert!(
+            has("taxes.vat", "Modules/Billing/Config/taxes.php"),
+            "{keys:?}"
+        );
+        assert!(
+            !has("billing.taxes.vat", "Modules/Billing/Config/taxes.php"),
+            "{keys:?}"
+        );
+        assert!(
+            !has("app.only_module", "Modules/Billing/config/app.php"),
+            "{keys:?}"
+        );
+        assert!(
+            has("billing.app.only_module", "Modules/Billing/config/app.php"),
             "{keys:?}"
         );
     }

@@ -57,7 +57,6 @@ pub struct Store {
     pending: Vec<String>,
     extra_roots: Vec<String>,
     vendor_config_done: BTreeSet<String>,
-    module_config_done: BTreeSet<String>,
     usages: usages::Index,
     scans: BTreeMap<String, Scan>,
     file_symbols: BTreeMap<String, Vec<ProjectSymbol>>,
@@ -240,36 +239,24 @@ impl Store {
         }
     }
 
-    /// Lazily index `config(...)` usages inside one module when jumping from a
-    /// key inside `{module_root}/Config/` or `config/` before background
-    /// scanning reaches the module directory.
-    pub fn ensure_module_config_usages(
-        &mut self,
-        project: &Project,
-        root: &str,
-        module_root: &str,
-    ) {
-        if module_root.is_empty() || !self.module_config_done.insert(module_root.to_owned()) {
+    pub fn prioritize_prefix(&mut self, project: &Project, root: &str, prefix: &str) {
+        if prefix.is_empty() {
             return;
         }
-        let glob = format!("{module_root}/**/*.php");
-        let prefix = format!("{module_root}/");
-        for path in find(project, root, &glob, 500) {
-            let rel_path = rel(root, &path).replace('\\', "/");
-            let inner = rel_path.strip_prefix(&prefix).unwrap_or("");
-            if inner.starts_with("Config/")
-                || inner.starts_with("config/")
-                || inner.starts_with("Database/")
-                || inner.starts_with("database/")
-                || inner.starts_with("Tests/")
-                || inner.starts_with("tests/")
-            {
-                continue;
-            }
-            if let Ok(text) = read_listed(project, &path) {
-                self.set_config_usages(&rel_path, &text);
+        if !self.listed {
+            self.list(project, root);
+        }
+        let mut rest = Vec::with_capacity(self.pending.len());
+        let mut chosen = Vec::new();
+        for path in std::mem::take(&mut self.pending) {
+            if path.starts_with(prefix) {
+                chosen.push(path);
+            } else {
+                rest.push(path);
             }
         }
+        rest.extend(chosen);
+        self.pending = rest;
     }
 
     pub fn files_using(&self, word: &str, except: &str) -> Vec<(String, u32)> {
