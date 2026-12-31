@@ -2,6 +2,10 @@
 
 All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+- `_ide_helper_models.php` fallback: when a migration does not define a column, completion and Ctrl+click fall back to `@property` entries from `_ide_helper_models.php` (parsed once and cached, invalidated on save and change). The unknown column inspection uses `_ide_helper_models.php` only for models whose table has no migration columns, keeping migrations as the source of truth whenever they exist.
+
 ## 0.18.2
 
 - Security: the plugin no longer writes, deletes or changes the owner of files outside the project through symbolic links. A project whose `storage/openidea/ide-helpers.php`, or a folder above it, linked elsewhere had the linked file overwritten when it was opened. The IDE helper stub, the hub tab files, the MCP server files, the agent configuration and guidelines, the Live Audit recorder and its log, *Run Selection in Tinker* and the files the plugin creates now refuse links and replace files instead of writing into them.

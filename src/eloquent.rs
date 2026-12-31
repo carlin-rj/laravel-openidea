@@ -660,6 +660,232 @@ pub fn scope_calls(text: &str, model: &str, name: &str) -> Vec<(usize, usize)> {
     out
 }
 
+fn parse_phpdoc_property_line(line: &str) -> Option<(String, String, usize)> {
+    let trimmed_start = line
+        .find(|c: char| !c.is_whitespace())
+        .unwrap_or(line.len());
+    let body = &line[trimmed_start..];
+    for tag in ["@property-read", "@property-write", "@property"] {
+        if let Some(pos) = body.find(tag) {
+            let after_idx = pos + tag.len();
+            let after = &body[after_idx..];
+            if !after.starts_with(|c: char| c.is_whitespace()) {
+                continue;
+            }
+            let rest_trimmed = after.trim_start();
+            let rest_offset = body.len() - rest_trimmed.len();
+            let mut byte_in_rest = 0usize;
+            while byte_in_rest < rest_trimmed.len() {
+                let slice = &rest_trimmed[byte_in_rest..];
+                let ws_len = slice
+                    .find(|c: char| !c.is_whitespace())
+                    .unwrap_or(slice.len());
+                byte_in_rest += ws_len;
+                if byte_in_rest >= rest_trimmed.len() {
+                    break;
+                }
+                let tok_start = byte_in_rest;
+                let tok_slice = &rest_trimmed[tok_start..];
+                let tok_len = tok_slice
+                    .find(char::is_whitespace)
+                    .unwrap_or(tok_slice.len());
+                let tok = &tok_slice[..tok_len];
+                if let Some(name) = tok.strip_prefix('$')
+                    && !name.is_empty()
+                    && name.chars().all(is_word)
+                {
+                    let ty = rest_trimmed[..tok_start].trim();
+                    let ty = if ty.is_empty() { "mixed" } else { ty };
+                    let name_offset = trimmed_start + rest_offset + tok_start + 1;
+                    return Some((name.to_owned(), ty.to_owned(), name_offset));
+                }
+                byte_in_rest += tok_len;
+            }
+            return None;
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdeHelperProp {
+    pub name: String,
+    pub ty: String,
+    pub range: openidea_plugin::Range,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IdeHelperIndex {
+    by_fqn: std::collections::BTreeMap<String, Vec<IdeHelperProp>>,
+    by_short: std::collections::BTreeMap<String, Vec<IdeHelperProp>>,
+}
+
+fn parse_ide_helper_class_name(trimmed: &str) -> Option<&str> {
+    let mut rest = trimmed;
+    loop {
+        if let Some(word) = ["abstract", "final", "readonly"]
+            .into_iter()
+            .find(|w| rest.starts_with(w))
+        {
+            let after = &rest[word.len()..];
+            if after.starts_with(|c: char| c.is_whitespace()) {
+                rest = after.trim_start();
+                continue;
+            }
+        }
+        break;
+    }
+    let after_class = rest.strip_prefix("class")?;
+    if !after_class.starts_with(|c: char| c.is_whitespace()) {
+        return None;
+    }
+    let name_part = after_class.trim_start();
+    let end = name_part
+        .char_indices()
+        .find(|(_, c)| !is_word(*c))
+        .map_or(name_part.len(), |(i, _)| i);
+    let name = &name_part[..end];
+    (!name.is_empty()).then_some(name)
+}
+
+fn parse_ide_helper_namespace(trimmed: &str) -> Option<String> {
+    let rest = trimmed.strip_prefix("namespace")?;
+    let first = rest.chars().next()?;
+    if !(first.is_whitespace() || first == '{' || first == ';') {
+        return None;
+    }
+    let end = rest.find(['{', ';'])?;
+    Some(rest[..end].trim().trim_start_matches('\\').to_owned())
+}
+
+impl IdeHelperIndex {
+    pub fn parse(text: &str) -> Self {
+        let mut index = Self::default();
+        let mut cur_line = 0u32;
+        let mut cur_ns = String::new();
+        let mut in_doc = false;
+        let mut doc_just_closed = false;
+        let mut pending: Vec<IdeHelperProp> = Vec::new();
+
+        let record_class =
+            |index: &mut Self, cur_ns: &str, cls_name: &str, pending: &mut Vec<IdeHelperProp>| {
+                if pending.is_empty() {
+                    return;
+                }
+                let short = cls_name.strip_prefix("IdeHelper").unwrap_or(cls_name);
+                let fqn = if cur_ns.is_empty() {
+                    short.to_owned()
+                } else {
+                    format!("{cur_ns}\\{short}")
+                };
+                let props = std::mem::take(pending);
+                let short_key = short.to_ascii_lowercase();
+                index
+                    .by_short
+                    .entry(short_key)
+                    .or_insert_with(|| props.clone());
+                let fqn_entry = index.by_fqn.entry(fqn.to_ascii_lowercase()).or_default();
+                for prop in props {
+                    let lower = prop.name.to_ascii_lowercase();
+                    if !fqn_entry
+                        .iter()
+                        .any(|p| p.name.to_ascii_lowercase() == lower)
+                    {
+                        fqn_entry.push(prop);
+                    }
+                }
+            };
+
+        let push_prop =
+            |pending: &mut Vec<IdeHelperProp>, line: &str, line_base_byte: usize, cur_line: u32| {
+                let slice = &line[line_base_byte..];
+                let Some((name, ty, rel_off)) = parse_phpdoc_property_line(slice) else {
+                    return;
+                };
+                let byte_in_line = line_base_byte + rel_off;
+                let col_start: u32 = line[..byte_in_line]
+                    .chars()
+                    .map(|c| c.len_utf16() as u32)
+                    .sum();
+                let col_end = col_start + name.chars().map(|c| c.len_utf16() as u32).sum::<u32>();
+                pending.push(IdeHelperProp {
+                    name,
+                    ty,
+                    range: openidea_plugin::Range::new(
+                        openidea_plugin::Position::new(cur_line, col_start),
+                        openidea_plugin::Position::new(cur_line, col_end),
+                    ),
+                });
+            };
+
+        for line in text.split_inclusive('\n') {
+            let trimmed = line.trim();
+            if !in_doc {
+                if let Some(ns) = parse_ide_helper_namespace(trimmed) {
+                    cur_ns = ns;
+                    pending.clear();
+                    doc_just_closed = false;
+                } else if let Some(open_pos) = line.find("/**") {
+                    pending.clear();
+                    doc_just_closed = false;
+                    let after_open = open_pos + 3;
+                    if let Some(close_rel) = line[after_open..].find("*/") {
+                        let doc_end = after_open + close_rel;
+                        push_prop(&mut pending, &line[..doc_end], after_open, cur_line);
+                        let tail = line[doc_end + 2..].trim();
+                        if let Some(cls_name) = parse_ide_helper_class_name(tail) {
+                            record_class(&mut index, &cur_ns, cls_name, &mut pending);
+                            doc_just_closed = false;
+                        } else {
+                            doc_just_closed = true;
+                        }
+                    } else {
+                        push_prop(&mut pending, line, after_open, cur_line);
+                        in_doc = true;
+                    }
+                } else if doc_just_closed {
+                    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#[")
+                    {
+                        doc_just_closed = true;
+                    } else if let Some(cls_name) = parse_ide_helper_class_name(trimmed) {
+                        record_class(&mut index, &cur_ns, cls_name, &mut pending);
+                        doc_just_closed = false;
+                    } else {
+                        pending.clear();
+                        doc_just_closed = false;
+                    }
+                }
+            } else if let Some(close_pos) = line.find("*/") {
+                push_prop(&mut pending, &line[..close_pos], 0, cur_line);
+                in_doc = false;
+                let tail = line[close_pos + 2..].trim();
+                if let Some(cls_name) = parse_ide_helper_class_name(tail) {
+                    record_class(&mut index, &cur_ns, cls_name, &mut pending);
+                    doc_just_closed = false;
+                } else {
+                    doc_just_closed = true;
+                }
+            } else {
+                push_prop(&mut pending, line, 0, cur_line);
+            }
+            cur_line += 1;
+        }
+        index
+    }
+
+    pub fn get(&self, fqn: &str, short: &str) -> &[IdeHelperProp] {
+        let clean = fqn.trim_start_matches('\\');
+        if clean.contains('\\')
+            && let Some(props) = self.by_fqn.get(&clean.to_ascii_lowercase())
+        {
+            return props;
+        }
+        self.by_short
+            .get(&short.to_ascii_lowercase())
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,5 +1006,80 @@ mod tests {
         );
         assert_eq!(origin(&text, cursor, "product"), class("Product", false));
         assert_eq!(origin(&text, cursor, "fresh"), class("Review", false));
+    }
+
+    #[test]
+    fn ide_helper_index_parses_namespaces_idehelper_prefix_and_utf16_ranges() {
+        let helper = "<?php\nnamespace App\\Models {\n    /**\n     * @property int $id\n     * @property string $wrong_ns\n     */\n    class WorkOrder extends \\Eloquent {}\n}\nnamespace App\\Entities {\n    /**\n     * 中文注释说明\n     * @property int $id 主键\n     * @property-read string $content 内容\n     * @property-write int $wms_visible 可见性\n     */\n    final class WorkOrder extends \\Eloquent {}\n\n    #[AllowDynamicProperties]\n    /** @property string $status 状态 */\n    class IdeHelperOrder {}\n}\nnamespace App\\Legacy;\n/**\n * @property string $legacy_code\n */\nclass LegacyOrder {}\nnamespace {\n    /** @property string $global_col */\n    class GlobalModel {}\n}\n";
+        let index = IdeHelperIndex::parse(helper);
+
+        let entity_props = index.get("App\\Entities\\WorkOrder", "WorkOrder");
+        assert_eq!(
+            entity_props
+                .iter()
+                .map(|p| (p.name.as_str(), p.ty.as_str()))
+                .collect::<Vec<_>>(),
+            [("id", "int"), ("content", "string"), ("wms_visible", "int")]
+        );
+        let line11 = helper.lines().nth(11).unwrap();
+        let expected_col: u32 = line11[..line11.find("id").unwrap()]
+            .chars()
+            .map(|c| c.len_utf16() as u32)
+            .sum();
+        assert_eq!(
+            entity_props[0].range,
+            openidea_plugin::Range::new(
+                openidea_plugin::Position::new(11, expected_col),
+                openidea_plugin::Position::new(11, expected_col + 2),
+            )
+        );
+        let line12 = helper.lines().nth(12).unwrap();
+        let expected_content_col: u32 = line12[..line12.find("content").unwrap()]
+            .chars()
+            .map(|c| c.len_utf16() as u32)
+            .sum();
+        assert_eq!(
+            entity_props[1].range,
+            openidea_plugin::Range::new(
+                openidea_plugin::Position::new(12, expected_content_col),
+                openidea_plugin::Position::new(12, expected_content_col + 7),
+            )
+        );
+
+        let wrong_ns_props = index.get("App\\Models\\WorkOrder", "WorkOrder");
+        assert_eq!(
+            wrong_ns_props
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["id", "wrong_ns"]
+        );
+
+        let order_props = index.get("App\\Entities\\Order", "Order");
+        assert_eq!(
+            order_props
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["status"]
+        );
+
+        let legacy_props = index.get("App\\Legacy\\LegacyOrder", "LegacyOrder");
+        assert_eq!(
+            legacy_props
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["legacy_code"]
+        );
+
+        let global_props = index.get("GlobalModel", "GlobalModel");
+        assert_eq!(
+            global_props
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            ["global_col"]
+        );
     }
 }

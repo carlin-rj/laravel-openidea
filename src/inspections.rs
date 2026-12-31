@@ -61,7 +61,7 @@ impl Laravel {
             })
             .collect();
         let psr4 = crate::casts::psr4(&project.read_file("composer.json").unwrap_or_default());
-        let models = self
+        let models: Vec<ModelFacts> = self
             .cache
             .get(RefKind::Model, project, root)
             .iter()
@@ -90,6 +90,37 @@ impl Laravel {
                     .entry(t.to_owned())
                     .or_default()
                     .insert(c.to_owned());
+            }
+        }
+        if let Some(ide_helper) = self.ide_helper_index(project, root) {
+            for model in &models {
+                if columns.get(&model.table).is_some_and(|s| !s.is_empty()) {
+                    continue;
+                }
+                let (ns, _) = crate::indexer::imports(&model.source);
+                let fqn = if ns.is_empty() {
+                    model.name.clone()
+                } else {
+                    format!("{ns}\\{}", model.name)
+                };
+                let rel_names: std::collections::BTreeSet<String> = model
+                    .relations
+                    .iter()
+                    .map(|r| r.to_ascii_lowercase())
+                    .collect();
+                let props = ide_helper.get(&fqn, &model.name);
+                if props.is_empty() {
+                    continue;
+                }
+                let mut fallback = std::collections::BTreeSet::new();
+                for prop in props {
+                    if !rel_names.contains(&prop.name.to_ascii_lowercase()) {
+                        fallback.insert(prop.name.clone());
+                    }
+                }
+                if !fallback.is_empty() {
+                    columns.insert(model.table.clone(), fallback);
+                }
             }
         }
         let mut sources: BTreeMap<String, String> = BTreeMap::new();
