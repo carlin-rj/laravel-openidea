@@ -70,6 +70,7 @@ The model of a call is taken from the start of its chain:
 | `Product::where('…')`, `Product::query()->where('…')`, `\App\Models\Product::with('…')` | `Product` (the class name, without its namespace) |
 | `$product->where('…')`, `$order->items()->where('…')` | the model of the variable, followed through the relation methods in the chain (see [Model members](Model-Members.md) for how variables are typed) |
 | `$query->where('…')` in a closure | the model the closure works on (see below) |
+| `DB::table('orders')`, `DB::table('orders as o')->leftJoin('items as i', …)`, or `$q = DB::table('orders')` | the table name (and any joined aliases) directly from the query chain |
 
 ### Closures
 
@@ -96,7 +97,7 @@ To get the closure itself written with a typed parameter, see [Typed closures](T
 - **The table of a model** is its `#[Table('…')]` attribute, then its `protected $table = '…'`, then the snake-case plural of the class name (`OrderItem` → `order_items`, `Category` → `categories`, `Address` → `addresses`, `Person` → `people`).
 - **Models** are the classes under `app/Models/` and under any `Models` folder inside `app/` (such as `app/Domain/Billing/Models/`). A class counts as a model when it extends `Model`, `Authenticatable`, `Pivot`, `MorphPivot`, `User` or a class whose name ends in `Model`, or when it extends another model.
 - **Relations** are the public methods of a model whose body calls `hasOne`, `hasMany`, `belongsTo`, `belongsToMany`, `morphTo`, `morphOne`, `morphMany`, `morphToMany`, `morphedByMany`, `hasOneThrough`, `hasManyThrough` or `hasOneOrMany`. The target is the first argument when it is `Class::class` or a class name string; `morphTo()` has none. A model that extends another model inherits its relations ([Types and inheritance](Types-and-Inheritance.md)).
-- A column string that contains a dot, a space or a parenthesis (`'orders.total'`, `DB::raw(…)`) is not completed.
+- A column string that contains a space or a parenthesis (`DB::raw(…)`) is not completed; dotted table/alias prefixes (`orders.total`, `o.total`) and column aliases (`total as t`) resolve the column name before `as`.
 - The second and third arguments of `where()`-style calls complete the values of a backed enum when the column is cast to one; see [Enum values](Inspection-Enum-Values.md).
 - In `exists:` and `unique:` validation rules, the table and then its columns complete the same way; see [Validation rules](Validation-Rules.md).
 - The indexes are rebuilt when a migration or a model file is saved or changed on disk, not while you type in it.

@@ -588,6 +588,153 @@ pub fn is_many(kind: &str) -> bool {
     )
 }
 
+fn parse_table_and_alias(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(pos) = lower.find(" as ") {
+        let table = trimmed[..pos]
+            .trim()
+            .rsplit('.')
+            .next()
+            .unwrap_or(trimmed)
+            .to_owned();
+        let alias = trimmed[pos + 4..].trim().to_owned();
+        if !table.is_empty() && !alias.is_empty() {
+            return (table, Some(alias));
+        }
+    }
+    let table = trimmed.rsplit('.').next().unwrap_or(trimmed).to_owned();
+    (table, None)
+}
+
+fn db_table_from_tokens(
+    tokens: &[Token],
+    from: usize,
+    end: usize,
+) -> Option<(String, std::collections::BTreeMap<String, String>)> {
+    let mut base = None;
+    let mut aliases = std::collections::BTreeMap::new();
+    let mut i = from;
+    while i < end {
+        let Some(name) = ident(tokens, i) else {
+            i += 1;
+            continue;
+        };
+        if tokens.get(i + 1).map(|t| &t.kind) != Some(&Kind::Open('(')) {
+            i += 1;
+            continue;
+        }
+        let is_table_call = name.eq_ignore_ascii_case("table")
+            && i >= 2
+            && ((tokens[i - 1].kind == Kind::DoubleColon
+                && ident(tokens, i - 2).is_some_and(|c| {
+                    c.rsplit('\\')
+                        .next()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("db"))
+                }))
+                || tokens[i - 1].kind == Kind::ObjectOp);
+        let is_join = matches!(
+            name.to_ascii_lowercase().as_str(),
+            "join" | "leftjoin" | "rightjoin" | "crossjoin"
+        ) && i >= 1
+            && tokens[i - 1].kind == Kind::ObjectOp;
+        if (is_table_call || is_join)
+            && let Some(Kind::Str { value, .. }) = tokens.get(i + 2).map(|t| &t.kind)
+        {
+            let (table, alias) = parse_table_and_alias(value);
+            if !table.is_empty() {
+                if let Some(a) = alias {
+                    aliases.insert(a, table.clone());
+                }
+                if is_table_call && base.is_none() {
+                    base = Some(table);
+                }
+            }
+        }
+        i += 1;
+    }
+    base.map(|b| (b, aliases))
+}
+
+pub fn db_table_context(
+    text: &str,
+    call_start: usize,
+) -> Option<(String, std::collections::BTreeMap<String, String>)> {
+    let cursor = call_start.min(text.len());
+    let scope = scope_start(text, cursor);
+    let tokens = tokenize(text, scope, (cursor + 1).min(text.len()));
+    let open = tokens
+        .iter()
+        .rposition(|t| t.start == call_start && t.kind == Kind::Open('('))?;
+    let mut stmt_start = open;
+    let mut depth = 0i32;
+    while stmt_start > 0 {
+        stmt_start -= 1;
+        match tokens[stmt_start].kind {
+            Kind::Close(_) => depth += 1,
+            Kind::Open(_) if depth > 0 => depth -= 1,
+            Kind::Semicolon | Kind::Assign | Kind::Open('{') | Kind::Open('(') if depth == 0 => {
+                stmt_start += 1;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let mut direct = db_table_from_tokens(&tokens, stmt_start, open);
+    if direct.is_none()
+        && let Some(Kind::Var(var)) = tokens.get(stmt_start).map(|t| &t.kind)
+    {
+        for (i, tok) in tokens.iter().enumerate().take(stmt_start) {
+            if matches!(&tok.kind, Kind::Var(v) if v == var)
+                && tokens.get(i + 1).map(|t| &t.kind) == Some(&Kind::Assign)
+            {
+                let mut end = stmt_start;
+                let mut d = 0i32;
+                for (k, t) in tokens.iter().enumerate().take(stmt_start).skip(i + 2) {
+                    match t.kind {
+                        Kind::Open(_) => d += 1,
+                        Kind::Close(_) => d -= 1,
+                        Kind::Semicolon if d == 0 => {
+                            end = k;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(found) = db_table_from_tokens(&tokens, i + 2, end) {
+                    direct = Some(found);
+                }
+            }
+        }
+        if let Some((_, ref mut aliases)) = direct {
+            if let Some((_, extra)) = db_table_from_tokens(&tokens, stmt_start, open) {
+                aliases.extend(extra);
+            } else {
+                let mut i = stmt_start;
+                while i < open {
+                    if let Some(name) = ident(&tokens, i)
+                        && matches!(
+                            name.to_ascii_lowercase().as_str(),
+                            "join" | "leftjoin" | "rightjoin" | "crossjoin"
+                        )
+                        && tokens.get(i + 1).map(|t| &t.kind) == Some(&Kind::Open('('))
+                        && let Some(Kind::Str { value, .. }) = tokens.get(i + 2).map(|t| &t.kind)
+                    {
+                        let (table, alias) = parse_table_and_alias(value);
+                        if let Some(a) = alias
+                            && !table.is_empty()
+                        {
+                            aliases.insert(a, table);
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+    }
+    direct
+}
+
 pub fn word_span(text: &str, cursor: usize) -> Option<(usize, usize)> {
     let cursor = cursor.min(text.len());
     if !text.is_char_boundary(cursor) {

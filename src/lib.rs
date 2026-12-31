@@ -1327,6 +1327,20 @@ impl Laravel {
             self.head_model(project, root, (text, arg.call_start), &head, &steps, 0)
         {
             arg.head = Some(model);
+        } else if let Some((table, _)) = eloquent::db_table_context(text, arg.call_start) {
+            arg.head = Some(format!("@table:{table}"));
+        }
+    }
+
+    fn resolve_table_alias(text: &str, call_start: usize, want: &mut Want) {
+        if let Want::Columns {
+            model: None,
+            table: Some(t),
+        } = want
+            && let Some((_, aliases)) = eloquent::db_table_context(text, call_start)
+            && let Some(real) = aliases.get(t.as_str())
+        {
+            *t = real.clone();
         }
     }
 
@@ -2245,7 +2259,10 @@ impl Laravel {
             self.infer_head(project, root, &doc.text, &mut arg);
         }
         let scope = scope_of(&doc.text);
-        let seg = refs::segment(&arg, cursor.checked_sub(arg.start)?, &scope)?;
+        let mut seg = refs::segment(&arg, cursor.checked_sub(arg.start)?, &scope)?;
+        if !blade {
+            Self::resolve_table_alias(&doc.text, arg.call_start, &mut seg.want);
+        }
         let key = arg
             .value
             .get(seg.start..seg.end)
@@ -3001,9 +3018,12 @@ impl Providers for Laravel {
         }
         let scope = scope_of(&doc.text);
         let within = cursor - arg.start;
-        let Some(seg) = refs::segment(&arg, within, &scope) else {
+        let Some(mut seg) = refs::segment(&arg, within, &scope) else {
             return Vec::new();
         };
+        if !blade {
+            Self::resolve_table_alias(&doc.text, arg.call_start, &mut seg.want);
+        }
         let (kind, entries) = self.resolve(&seg.want, &project, &root, doc);
         let start = (arg.start + seg.start).min(cursor);
         let quote = doc.text[..arg.start]
@@ -7158,6 +7178,71 @@ return [
                 .references
                 .iter()
                 .any(|a| a.key == "laravel-config#app.name")
+        );
+    }
+
+    #[test]
+    fn db_table_columns_complete_and_jump_with_joins_and_aliases() {
+        let host = setup();
+        host.add_file(
+            "database/migrations/2024_01_01_create_work_orders_table.php",
+            "<?php\nSchema::create('work_orders', function (Blueprint $table) {\n    $table->id();\n    $table->integer('status');\n});\n",
+        );
+        host.add_file(
+            "database/migrations/2024_01_02_create_work_order_details_table.php",
+            "<?php\nSchema::create('work_order_details', function (Blueprint $table) {\n    $table->id();\n    $table->foreignId('work_order_id');\n    $table->text('content');\n});\n",
+        );
+        let src = r#"<?php
+use Illuminate\Support\Facades\DB;
+
+function query() {
+    DB::table('work_order_details')->select(['content'])->where('content', 'x')->get();
+    DB::table('work_orders as wo')
+        ->leftJoin('work_order_details as d', 'd.work_order_id', '=', 'wo.id')
+        ->select(['wo.status', 'd.content'])
+        ->get();
+    $q = DB::table('work_order_details');
+    $q->where('content', 'y')->get();
+}
+"#;
+        let d = doc("app/Http/Controllers/DbController.php", src);
+        let mut plugin = Laravel::default();
+
+        let direct = plugin.definition(&d, at(src, "select(['content'])", 10));
+        assert_eq!(
+            direct[0].path,
+            "/project/database/migrations/2024_01_02_create_work_order_details_table.php"
+        );
+        assert_eq!(direct[0].range.start.line, 4);
+
+        let wo_status = plugin.definition(&d, at(src, "wo.status", 4));
+        assert_eq!(
+            wo_status[0].path,
+            "/project/database/migrations/2024_01_01_create_work_orders_table.php"
+        );
+        assert_eq!(wo_status[0].range.start.line, 3);
+
+        let d_content = plugin.definition(&d, at(src, "d.content", 3));
+        assert_eq!(
+            d_content[0].path,
+            "/project/database/migrations/2024_01_02_create_work_order_details_table.php"
+        );
+        assert_eq!(d_content[0].range.start.line, 4);
+
+        let split = plugin.definition(&d, at(src, "where('content', 'y')", 8));
+        assert_eq!(
+            split[0].path,
+            "/project/database/migrations/2024_01_02_create_work_order_details_table.php"
+        );
+        assert_eq!(split[0].range.start.line, 4);
+
+        let items = plugin.completion(&d, at(src, "select(['content'])", 10), None);
+        assert!(labels(&items).contains(&"content"), "{:?}", labels(&items));
+        let joined_items = plugin.completion(&d, at(src, "wo.status", 4), None);
+        assert!(
+            labels(&joined_items).contains(&"status"),
+            "{:?}",
+            labels(&joined_items)
         );
     }
 }

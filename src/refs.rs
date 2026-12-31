@@ -355,6 +355,9 @@ const VERBS: [&str; 8] = [
 
 fn model_head(head: Option<&str>) -> Option<String> {
     let head = head?;
+    if head.starts_with("@table:") {
+        return Some(head.to_owned());
+    }
     head.chars()
         .next()
         .is_some_and(char::is_uppercase)
@@ -587,10 +590,12 @@ const ENUM_VALUE_METHODS: [&str; 9] = [
 
 fn model_ctx(arg: &StringArg, name: &str) -> Option<(Ctx, usize, bool)> {
     let model = model_head(arg.head.as_deref())?;
-    if ENUM_VALUE_METHODS.contains(&name) && (1..=2).contains(&arg.arg) && !arg.is_key {
+    let is_table = model.starts_with("@table:");
+    if !is_table && ENUM_VALUE_METHODS.contains(&name) && (1..=2).contains(&arg.arg) && !arg.is_key
+    {
         return Some((Ctx::EnumValues(model), arg.arg, name.ends_with("in")));
     }
-    if RELATION_METHODS.contains(&name) {
+    if !is_table && RELATION_METHODS.contains(&name) {
         return Some((Ctx::Relations(model), 0, true));
     }
     if (arg.is_key || arg.in_array && !arg.after_arrow) && COLUMN_KEY_METHODS.contains(&name) {
@@ -859,6 +864,56 @@ fn relation_segment(model: String, value: &str, at: usize) -> Option<Segment> {
     })
 }
 
+fn column_segment(model: Option<String>, value: &str, at: usize) -> Option<Segment> {
+    if value.contains('(') {
+        return None;
+    }
+    let (model, default_table) = match model {
+        Some(m) => match m.strip_prefix("@table:") {
+            Some(t) => (None, Some(t.to_owned())),
+            None => (Some(m), None),
+        },
+        None => (None, None),
+    };
+    let lower = value.to_ascii_lowercase();
+    let end = if let Some(as_pos) = lower.find(" as ") {
+        if at > as_pos {
+            return None;
+        }
+        value[..as_pos].trim_end().len()
+    } else {
+        value.len()
+    };
+    let col_part = &value[..end];
+    if let Some(dot) = col_part.rfind('.') {
+        if at > dot {
+            if &col_part[dot + 1..] == "*" {
+                return None;
+            }
+            let table = (!col_part[..dot].is_empty())
+                .then(|| col_part[..dot].to_owned())
+                .or(default_table);
+            return Some(Segment {
+                want: Want::Columns { model, table },
+                start: dot + 1,
+                end,
+            });
+        }
+        return None;
+    }
+    if col_part.contains(' ') {
+        return None;
+    }
+    Some(Segment {
+        want: Want::Columns {
+            model,
+            table: default_table,
+        },
+        start: 0,
+        end,
+    })
+}
+
 pub fn segment(arg: &StringArg, at: usize, scope: &Scope) -> Option<Segment> {
     let (ctx, position, arrays) = ctx_of(arg, scope)?;
     if arg.arg != position || arg.in_array && !arrays {
@@ -883,9 +938,7 @@ pub fn segment(arg: &StringArg, at: usize, scope: &Scope) -> Option<Segment> {
             rules_segment(value, at)
         }
         Ctx::Casts if !arg.is_key => casts_segment(value, at),
-        Ctx::Columns(model) if !value.contains(['.', ' ', '(']) => {
-            whole(Want::Columns { model, table: None })
-        }
+        Ctx::Columns(model) => column_segment(model, value, at),
         Ctx::Relations(model) => relation_segment(model, value, at),
         Ctx::Methods(class) if !arg.is_key => whole(Want::Methods(class)),
         Ctx::OpenApiRef if !arg.is_key => whole(Want::OpenApiRef),

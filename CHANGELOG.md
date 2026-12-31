@@ -2,6 +2,10 @@
 
 All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+- `DB::table()` chains: column completion and Ctrl+click Go to Definition now resolve migration columns for `DB::table('table')`, `join` / `leftJoin` / `rightJoin` / `crossJoin` table aliases (`wo.status`, `d.content`), and local variables assigned from `DB::table(...)`.
+
 ## 0.18.2
 
 - Security: the plugin no longer writes, deletes or changes the owner of files outside the project through symbolic links. A project whose `storage/openidea/ide-helpers.php`, or a folder above it, linked elsewhere had the linked file overwritten when it was opened. The IDE helper stub, the hub tab files, the MCP server files, the agent configuration and guidelines, the Live Audit recorder and its log, *Run Selection in Tinker* and the files the plugin creates now refuse links and replace files instead of writing into them.

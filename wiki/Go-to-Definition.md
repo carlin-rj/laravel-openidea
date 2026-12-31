@@ -65,7 +65,7 @@ Click on the name after `<x-` or `<livewire:`.
 | A relation after `->` (`$order->user`) | the related model's class |
 | A column cast to an enum (`$order->status`) | the enum |
 | A column cast to a class (`$coupon->discount`) | the class its cast's `get()` returns, or the cast class — [Casts](Casts.md) |
-| Any other column after `->` | the migration line that creates it — [Model members](Model-Members.md) |
+| Any other column after `->` or in a `DB::table()` chain (including `join` aliases and local query variables) | the migration line that creates it — [Model members](Model-Members.md), [Eloquent columns and relations](Eloquent-Columns-and-Relations.md) |
 | A scope call (`Product::published()`, `$query->published()`) | the scope method — [Scopes](Scopes.md) |
 | `factory` in `User::factory()` | the model's factory class, or `HasFactory::factory()` when it has none — [Factories](Factories.md) |
 | `HasFactory` in a model | the model's factory class, or the `HasFactory` trait |
