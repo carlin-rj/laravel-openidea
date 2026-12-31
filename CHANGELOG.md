@@ -2,6 +2,10 @@
 
 All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+- Container-resolved calls: member completion after `->` / `?->` and Find Usages on PHP method declarations now follow `app(Foo::class)->`, `resolve(Foo::class)->`, `App::make(Foo::class)->`, `app()->make(...)`, `$this->app->make(...)`, and local variables assigned from them, including inheritance, traits, and interfaces. All container lookups share one hierarchy walker and use `modules::psr4` so module layouts from `config/modules.php` and per-module `composer.json` behave consistently across completion, Go to Definition, and Find Usages.
+
 ## 0.18.2
 
 - Security: the plugin no longer writes, deletes or changes the owner of files outside the project through symbolic links. A project whose `storage/openidea/ide-helpers.php`, or a folder above it, linked elsewhere had the linked file overwritten when it was opened. The IDE helper stub, the hub tab files, the MCP server files, the agent configuration and guidelines, the Live Audit recorder and its log, *Run Selection in Tinker* and the files the plugin creates now refuse links and replace files instead of writing into them.

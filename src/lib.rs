@@ -2845,13 +2845,28 @@ impl Providers for Laravel {
         at: Position,
         _trigger: Option<&str>,
     ) -> Vec<CompletionItem> {
-        let Some((project, root)) = self.laravel_project(&doc.path) else {
+        let Some((project, root)) = self.laravel_project_fast(&doc.path) else {
             return Vec::new();
         };
-        self.unreported_changes(&project, &root);
         let Some(cursor) = offset(&doc.text, at) else {
             return Vec::new();
         };
+        let blade = is_blade(&doc.path);
+        if php::open_arg_at(&doc.text, blade, cursor).is_none()
+            && let Some((members, start)) =
+                container::members_at(&project, &root, &doc.text, cursor)
+        {
+            let replace = Range::new(position(&doc.text, start), at);
+            let out = object_items(&members, &doc.text[start..cursor], replace);
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        if !self.cache.has_framework(&root) {
+            let _task = host::begin_task("Indexing the Laravel project", false);
+            self.warm_up(&project, &root, COLD_BUDGET);
+        }
+        self.unreported_changes(&project, &root);
         if is_env_file(&doc.path) {
             return self.env_completion(&project, &root, doc, cursor, at);
         }
@@ -2880,7 +2895,6 @@ impl Providers for Laravel {
                 );
             }
         }
-        let blade = is_blade(&doc.path);
         if !blade
             && doc.path.ends_with(".php")
             && let Some(start) = namespaces::typed_at(&doc.text, cursor)
@@ -7159,5 +7173,173 @@ return [
                 .iter()
                 .any(|a| a.key == "laravel-config#app.name")
         );
+    }
+
+    #[test]
+    fn container_method_calls_index_definitions_and_references_with_inheritance() {
+        use openidea_plugin::indexing::{Document as IndexDoc, DocumentIndexer};
+
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^10.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        let svc_src = "<?php\nnamespace App\\Services;\nclass OrderService\n{\n    public function fulfill(string $sn): void {}\n}\n";
+        let ctrl_src = "<?php\nnamespace App\\Http\\Controllers;\nuse App\\Services\\OrderService;\nuse Modules\\Billing\\Services\\InvoiceService;\nclass OrderController\n{\n    public function store()\n    {\n        app(OrderService::class)->fulfill('A1');\n        $svc = app(OrderService::class);\n        $svc->Fulfill('A2');\n        app(InvoiceService::class)->charge();\n        app(InvoiceService::class)->writeAudit();\n    }\n}\n";
+        let base_src = "<?php\nnamespace Modules\\Billing\\Services;\nuse Modules\\Billing\\Traits\\Auditable;\nabstract class BaseBilling\n{\n    use Auditable;\n    public function charge(): void {}\n}\n";
+        let trait_src = "<?php\nnamespace Modules\\Billing\\Traits;\ntrait Auditable\n{\n    public function writeAudit(): void {}\n}\n";
+        let inv_src = "<?php\nnamespace Modules\\Billing\\Services;\nclass InvoiceService extends BaseBilling {}\n";
+
+        host.add_file("app/Services/OrderService.php", svc_src);
+        host.add_file("app/Http/Controllers/OrderController.php", ctrl_src);
+        host.add_file("Modules/Billing/Services/BaseBilling.php", base_src);
+        host.add_file("Modules/Billing/Traits/Auditable.php", trait_src);
+        host.add_file("Modules/Billing/Services/InvoiceService.php", inv_src);
+
+        let mut plugin = Laravel::default();
+        let index = |plugin: &mut Laravel, rel: &str, text: &str| {
+            DocumentIndexer::index(
+                plugin,
+                &IndexDoc {
+                    path: format!("/project/{rel}"),
+                    text: text.into(),
+                    symbols: Vec::new(),
+                },
+            )
+        };
+
+        let svc_edges = index(&mut plugin, "app/Services/OrderService.php", svc_src);
+        let base_edges = index(
+            &mut plugin,
+            "Modules/Billing/Services/BaseBilling.php",
+            base_src,
+        );
+        let trait_edges = index(
+            &mut plugin,
+            "Modules/Billing/Traits/Auditable.php",
+            trait_src,
+        );
+        let ctrl_edges = index(
+            &mut plugin,
+            "app/Http/Controllers/OrderController.php",
+            ctrl_src,
+        );
+
+        let fulfill_key = "laravel-container-method#App\\Services\\OrderService::fulfill";
+        let charge_inv_key =
+            "laravel-container-method#Modules\\Billing\\Services\\InvoiceService::charge";
+        let charge_base_key =
+            "laravel-container-method#Modules\\Billing\\Services\\BaseBilling::charge";
+        let audit_trait_key =
+            "laravel-container-method#Modules\\Billing\\Traits\\Auditable::writeaudit";
+
+        assert!(svc_edges.definitions.iter().any(|a| a.key == fulfill_key));
+        assert!(
+            base_edges
+                .definitions
+                .iter()
+                .any(|a| a.key == charge_base_key)
+        );
+        assert!(
+            trait_edges
+                .definitions
+                .iter()
+                .any(|a| a.key == audit_trait_key)
+        );
+
+        let fulfill_refs: Vec<u32> = ctrl_edges
+            .references
+            .iter()
+            .filter(|a| a.key == fulfill_key)
+            .map(|a| a.range.start.line)
+            .collect();
+        assert_eq!(fulfill_refs, [8, 10]);
+
+        assert!(
+            ctrl_edges
+                .references
+                .iter()
+                .any(|a| a.key == charge_inv_key)
+        );
+        assert!(
+            ctrl_edges
+                .references
+                .iter()
+                .any(|a| a.key == charge_base_key)
+        );
+        assert!(
+            ctrl_edges
+                .references
+                .iter()
+                .any(|a| a.key == audit_trait_key)
+        );
+    }
+
+    #[test]
+    fn completion_suggests_container_resolved_methods_and_properties() {
+        use openidea_plugin::providers::CompletionKind;
+
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^10.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Services/OrderService.php",
+            "<?php\nnamespace App\\Services;\nclass OrderService\n{\n    public string $channel = 'web';\n    public function fulfill(string $sn): void {}\n    public function cancel(int $id): bool { return true; }\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Services/BaseBilling.php",
+            "<?php\nnamespace Modules\\Billing\\Services;\nuse Modules\\Billing\\Traits\\Auditable;\nabstract class BaseBilling\n{\n    use Auditable;\n    public function charge(int $amount): void {}\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Traits/Auditable.php",
+            "<?php\nnamespace Modules\\Billing\\Traits;\ntrait Auditable\n{\n    public function writeAudit(): void {}\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/Services/InvoiceService.php",
+            "<?php\nnamespace Modules\\Billing\\Services;\nclass InvoiceService extends BaseBilling {}\n",
+        );
+
+        let mut plugin = Laravel::default();
+
+        let direct = "<?php\nuse App\\Services\\OrderService;\napp(OrderService::class)->";
+        let items = plugin.completion(
+            &doc("app/Http/Controllers/OrderController.php", direct),
+            position(direct, direct.len()),
+            Some(">"),
+        );
+        let fulfill = items
+            .iter()
+            .find(|i| i.label == "fulfill")
+            .expect("fulfill method");
+        assert_eq!(fulfill.kind, Some(CompletionKind::Method));
+        assert_eq!(fulfill.insert_text, "fulfill($0)");
+        assert_eq!(fulfill.detail.as_deref(), Some("(string $sn): void"));
+        assert!(items.iter().any(|i| i.label == "channel"));
+        assert!(items.iter().any(|i| i.label == "cancel"));
+
+        let filtered = "<?php\nuse App\\Services\\OrderService;\napp(OrderService::class)->ful";
+        let at_pos = position(filtered, filtered.len());
+        let items = plugin.completion(
+            &doc("app/Http/Controllers/OrderController.php", filtered),
+            at_pos,
+            None,
+        );
+        assert_eq!(labels(&items), ["fulfill"]);
+        assert_eq!(
+            items[0].replace,
+            Some(Range::new(position(filtered, filtered.len() - 3), at_pos))
+        );
+
+        let var_src = "<?php\nuse Modules\\Billing\\Services\\InvoiceService;\n$svc = app(InvoiceService::class);\n$svc->";
+        let items = plugin.completion(
+            &doc("app/Http/Controllers/OrderController.php", var_src),
+            position(var_src, var_src.len()),
+            Some(">"),
+        );
+        let names = labels(&items);
+        assert!(names.contains(&"charge"));
+        assert!(names.contains(&"writeAudit"));
     }
 }
