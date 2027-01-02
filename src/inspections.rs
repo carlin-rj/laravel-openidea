@@ -113,7 +113,7 @@ impl Laravel {
                     continue;
                 }
                 let mut fallback = std::collections::BTreeSet::new();
-                for prop in props {
+                for prop in props.iter().filter(|p| p.column) {
                     if !rel_names.contains(&prop.name.to_ascii_lowercase()) {
                         fallback.insert(prop.name.clone());
                     }

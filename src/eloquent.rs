@@ -660,7 +660,7 @@ pub fn scope_calls(text: &str, model: &str, name: &str) -> Vec<(usize, usize)> {
     out
 }
 
-fn parse_phpdoc_property_line(line: &str) -> Option<(String, String, usize)> {
+fn parse_phpdoc_property_line(line: &str) -> Option<(String, String, usize, bool)> {
     let trimmed_start = line
         .find(|c: char| !c.is_whitespace())
         .unwrap_or(line.len());
@@ -697,7 +697,12 @@ fn parse_phpdoc_property_line(line: &str) -> Option<(String, String, usize)> {
                     let ty = rest_trimmed[..tok_start].trim();
                     let ty = if ty.is_empty() { "mixed" } else { ty };
                     let name_offset = trimmed_start + rest_offset + tok_start + 1;
-                    return Some((name.to_owned(), ty.to_owned(), name_offset));
+                    return Some((
+                        name.to_owned(),
+                        ty.to_owned(),
+                        name_offset,
+                        tag == "@property",
+                    ));
                 }
                 byte_in_rest += tok_len;
             }
@@ -711,6 +716,7 @@ fn parse_phpdoc_property_line(line: &str) -> Option<(String, String, usize)> {
 pub struct IdeHelperProp {
     pub name: String,
     pub ty: String,
+    pub column: bool,
     pub range: openidea_plugin::Range,
 }
 
@@ -799,7 +805,7 @@ impl IdeHelperIndex {
         let push_prop =
             |pending: &mut Vec<IdeHelperProp>, line: &str, line_base_byte: usize, cur_line: u32| {
                 let slice = &line[line_base_byte..];
-                let Some((name, ty, rel_off)) = parse_phpdoc_property_line(slice) else {
+                let Some((name, ty, rel_off, column)) = parse_phpdoc_property_line(slice) else {
                     return;
                 };
                 let byte_in_line = line_base_byte + rel_off;
@@ -811,6 +817,7 @@ impl IdeHelperIndex {
                 pending.push(IdeHelperProp {
                     name,
                     ty,
+                    column,
                     range: openidea_plugin::Range::new(
                         openidea_plugin::Position::new(cur_line, col_start),
                         openidea_plugin::Position::new(cur_line, col_end),

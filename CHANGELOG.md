@@ -6,6 +6,13 @@ All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](h
 
 - `_ide_helper_models.php` fallback: when a migration does not define a column, completion and Ctrl+click fall back to `@property` entries from `_ide_helper_models.php` (parsed once and cached, invalidated on save and change). The unknown column inspection uses `_ide_helper_models.php` only for models whose table has no migration columns, keeping migrations as the source of truth whenever they exist.
 
+## 0.19.0
+
+- Objects from the service container complete their public methods and properties after `->` and `?->`: `app(Foo::class)`, `resolve(Foo::class)`, `App::make(Foo::class)`, `app()->make(Foo::class)`, `$this->app->make(Foo::class)` and variables assigned from them. Members of parent classes, traits, interfaces and classes in `vendor` are included.
+- Find Usages on a method lists the calls made through the container, including those made on a subclass or on a class that uses the trait.
+- `nwidart/laravel-modules`: config keys use the names the module's service provider gives them with `mergeConfigFrom(…)`, `$nameLower` or `$moduleNameLower`, or else the `alias` in `module.json`. Files the provider doesn't name keep the name of their layout: `Config/taxes.php` is `taxes.…` and `config/taxes.php` is `billing.taxes.…`.
+- Ctrl+click and Find Usages on a key in a module's config file list where it is read, starting with the files of that module.
+
 ## 0.18.2
 
 - Security: the plugin no longer writes, deletes or changes the owner of files outside the project through symbolic links. A project whose `storage/openidea/ide-helpers.php`, or a folder above it, linked elsewhere had the linked file overwritten when it was opened. The IDE helper stub, the hub tab files, the MCP server files, the agent configuration and guidelines, the Live Audit recorder and its log, *Run Selection in Tinker* and the files the plugin creates now refuse links and replace files instead of writing into them.

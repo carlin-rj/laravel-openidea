@@ -29,6 +29,7 @@ Renaming `index` to `list` writes `->name('users.list')` and `route('admin.users
 | Route name | `->name('…')` in `routes/**/*.php`, under `Route::name('…')` group prefixes | `route()`, `to_route()`, `redirect()->route()`, `Route::has()`, `@routeIs` and the other calls that take a route name |
 | Config key | The array keys of `config/**/*.php` (nested keys included) | `config()`, `Config::get()` and the other calls that take a config key |
 | Translation key | The array keys of `lang/<locale>/*.php` and `resources/lang/<locale>/*.php`, in every locale | `__()`, `trans()`, `trans_choice()`, `@lang` and the other calls that take a translation key |
+| Container-resolved method | Non-constructor methods declared in PHP classes, interfaces, traits, and enums | `app(Foo::class)->bar()`, `resolve(Foo::class)->bar()`, `App::make(Foo::class)->bar()`, `app()->make(...)`, `$this->app->make(...)`, and local variables assigned from them (including inherited and trait methods) |
 
 Usages are read in the same files as [Gutter usages](Gutter-Usages.md#what-counts-as-a-usage): `.php` files under `app/`, `database/`, `routes/`, `tests/`, `config/` and `resources/views/` (Blade included), plus `bootstrap/app.php`, `bootstrap/providers.php` and the files of enabled [modules](Modules.md).
 

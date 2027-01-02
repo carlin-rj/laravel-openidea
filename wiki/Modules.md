@@ -27,7 +27,7 @@ Both layouts of the package work, also mixed in one project.
 | Jobs, listeners, mail, notifications, commands, policies, providers | the folder of the same name | the same under `app/` | |
 | Tests | `Tests/` | `tests/` | |
 
-`billing` is the module's name in lowercase.
+`billing` is the module's name in lowercase, or the `$moduleNameLower` / `$nameLower` property from its service provider (falling back to `alias` in `module.json`). An explicit `mergeConfigFrom(...)` call in the module's service provider overrides the default config name for that file, including concatenation or double-quoted interpolation with `$this->nameLower` / `$this->moduleNameLower`. Ctrl+click on a key inside a module config file jumps back to its usages, and Find Usages matches the same keys.
 
 ## Routes and controllers
 
@@ -38,7 +38,7 @@ Classes are located through the project's `composer.json` and the `composer.json
 ## Limits
 
 - Blade components and Livewire components inside modules are not completed.
-- A view or config name that a service provider registers under something other than the module's lowercase name is not followed.
+- A view name that a service provider registers under something other than the module's lowercase name, or a `mergeConfigFrom` key built from dynamic expressions other than `$this->nameLower` / `$this->moduleNameLower`, is not followed.
 
 ---
 [← Wiki home](Home.md)
