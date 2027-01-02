@@ -239,6 +239,26 @@ impl Store {
         }
     }
 
+    pub fn prioritize_prefix(&mut self, project: &Project, root: &str, prefix: &str) {
+        if prefix.is_empty() {
+            return;
+        }
+        if !self.listed {
+            self.list(project, root);
+        }
+        let mut rest = Vec::with_capacity(self.pending.len());
+        let mut chosen = Vec::new();
+        for path in std::mem::take(&mut self.pending) {
+            if path.starts_with(prefix) {
+                chosen.push(path);
+            } else {
+                rest.push(path);
+            }
+        }
+        rest.extend(chosen);
+        self.pending = rest;
+    }
+
     pub fn files_using(&self, word: &str, except: &str) -> Vec<(String, u32)> {
         self.usages.files_using(word, except)
     }

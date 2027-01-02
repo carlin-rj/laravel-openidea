@@ -1618,7 +1618,10 @@ impl Laravel {
             return None;
         }
         let own = project::rel(root, &doc.path).replace('\\', "/");
-        let file = keyrefs::config_file(&own)?;
+        let prefixes = modules::config_prefixes(project, &own);
+        if prefixes.is_empty() {
+            return None;
+        }
         let bytes = doc.text.as_bytes();
         let keys = php::array_keys(&php::tokenize(&doc.text, 0, doc.text.len()));
         let key = keys.into_iter().find(|k| {
@@ -1630,21 +1633,35 @@ impl Laravel {
             let from = k.start - usize::from(quoted);
             from <= cursor && cursor <= k.end
         })?;
-        let full_key = format!("{file}.{}", key.path);
+        let module_root = modules::place(&own).map(|p| p.root);
         if !self.usages_ready(root) {
+            if let Some(module_root) = module_root {
+                let prefix = format!("{module_root}/");
+                self.store(root).prioritize_prefix(project, root, &prefix);
+            }
             self.read_project(project, root, std::time::Duration::from_millis(20));
         }
-        let top = file.rsplit('.').next().unwrap_or(file.as_str());
-        self.store(root)
-            .ensure_vendor_config_usages(project, root, top);
-        let mut found = self.store(root).config_usages(root, &full_key, &own);
-        let prefix = format!("{full_key}.");
-        for (used, range) in projectfiles::extract_config_usages(&own, &doc.text) {
-            if used == full_key || used.starts_with(&prefix) {
-                found.push(Location {
-                    path: doc.path.clone(),
-                    range,
-                });
+        if module_root.is_none() {
+            let top = prefixes[0]
+                .rsplit('.')
+                .next()
+                .unwrap_or(prefixes[0].as_str());
+            self.store(root)
+                .ensure_vendor_config_usages(project, root, top);
+        }
+        let self_usages = projectfiles::extract_config_usages(&own, &doc.text);
+        let mut found = Vec::new();
+        for file in &prefixes {
+            let full_key = format!("{file}.{}", key.path);
+            found.extend(self.store(root).config_usages(root, &full_key, &own));
+            let prefix = format!("{full_key}.");
+            for (used, range) in &self_usages {
+                if used == &full_key || used.starts_with(&prefix) {
+                    found.push(Location {
+                        path: doc.path.clone(),
+                        range: *range,
+                    });
+                }
             }
         }
         found.sort_by(|a, b| {
@@ -3410,6 +3427,12 @@ impl openidea_plugin::Plugin for Laravel {
                         && let Ok(text) = project.read_file(path)
                     {
                         self.remember_original(&root, path, &text, true);
+                        let rel_path = project::rel(&root, path).replace('\\', "/");
+                        let store = self.store(&root);
+                        store.ensure_roots(&project, &root);
+                        if store.tracks(&rel_path) {
+                            store.set_config_usages(&rel_path, &text);
+                        }
                     }
                     paths.insert(path.clone());
                 }
@@ -7158,6 +7181,190 @@ return [
                 .references
                 .iter()
                 .any(|a| a.key == "laravel-config#app.name")
+        );
+    }
+
+    #[test]
+    fn module_config_keys_jump_both_ways_and_emit_find_usages_edges() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^11.0"}}"#,
+        );
+        host.add_file(
+            "modules_statuses.json",
+            r#"{"WorkOrder":true,"Billing":true}"#,
+        );
+        let wo_config = "<?php\nreturn [\n    'timeout' => 30,\n];\n";
+        let wo_express = "<?php\nreturn [\n    'url' => 'https://express.example.test',\n];\n";
+        let billing_invoice = "<?php\nreturn [\n    'prefix' => 'INV',\n];\n";
+        host.add_file("Modules/WorkOrder/Config/config.php", wo_config);
+        host.add_file("Modules/WorkOrder/Config/express.php", wo_express);
+        host.add_file(
+            "Modules/WorkOrder/Providers/WorkOrderServiceProvider.php",
+            "<?php\nclass WorkOrderServiceProvider {\n    public function register() {\n        $this->mergeConfigFrom(module_path($this->moduleName, 'Config/express.php'), 'yc_express');\n    }\n}\n",
+        );
+        host.add_file("Modules/Billing/config/invoice.php", billing_invoice);
+        let wo_service = "<?php\nclass WorkOrderService {\n    public function run() {\n        return config('workorder.timeout') . config('yc_express.url');\n    }\n}\n";
+        host.add_file(
+            "Modules/WorkOrder/Services/WorkOrderService.php",
+            wo_service,
+        );
+        let app_service = "<?php\nclass InvoiceService {\n    public function prefix() {\n        return config('billing.invoice.prefix');\n    }\n}\n";
+        host.add_file("app/Services/InvoiceService.php", app_service);
+
+        let mut plugin = Laravel::default();
+        let pairs = |locs: Vec<Location>| -> Vec<(String, u32)> {
+            let mut out: Vec<_> = locs
+                .into_iter()
+                .map(|l| {
+                    (
+                        l.path.trim_start_matches("/project/").to_owned(),
+                        l.range.start.line,
+                    )
+                })
+                .collect();
+            out.sort();
+            out
+        };
+
+        let wo_doc = doc(
+            "Modules/WorkOrder/Services/WorkOrderService.php",
+            wo_service,
+        );
+        assert_eq!(
+            pairs(plugin.definition(&wo_doc, at(wo_service, "workorder.timeout", 3))),
+            [("Modules/WorkOrder/Config/config.php".to_owned(), 2)]
+        );
+        assert_eq!(
+            pairs(plugin.definition(&wo_doc, at(wo_service, "yc_express.url", 3))),
+            [("Modules/WorkOrder/Config/express.php".to_owned(), 2)]
+        );
+        let inv_doc = doc("app/Services/InvoiceService.php", app_service);
+        assert_eq!(
+            pairs(plugin.definition(&inv_doc, at(app_service, "billing.invoice.prefix", 3))),
+            [("Modules/Billing/config/invoice.php".to_owned(), 2)]
+        );
+
+        let mut cold = Laravel::default();
+        let wo_cfg_doc = doc("Modules/WorkOrder/Config/config.php", wo_config);
+        assert_eq!(
+            pairs(cold.definition(&wo_cfg_doc, at(wo_config, "timeout", 2))),
+            [(
+                "Modules/WorkOrder/Services/WorkOrderService.php".to_owned(),
+                3
+            )]
+        );
+        let wo_exp_doc = doc("Modules/WorkOrder/Config/express.php", wo_express);
+        assert_eq!(
+            pairs(cold.definition(&wo_exp_doc, at(wo_express, "url", 1))),
+            [(
+                "Modules/WorkOrder/Services/WorkOrderService.php".to_owned(),
+                3
+            )]
+        );
+        let bill_doc = doc("Modules/Billing/config/invoice.php", billing_invoice);
+        assert_eq!(
+            pairs(cold.definition(&bill_doc, at(billing_invoice, "prefix", 2))),
+            [("app/Services/InvoiceService.php".to_owned(), 3)]
+        );
+
+        let cfg_edges = plugin.key_edges("/project/Modules/WorkOrder/Config/config.php", wo_config);
+        assert!(
+            cfg_edges
+                .definitions
+                .iter()
+                .any(|a| a.key == "laravel-config#workorder.timeout"),
+            "{:?}",
+            cfg_edges.definitions
+        );
+        let exp_edges =
+            plugin.key_edges("/project/Modules/WorkOrder/Config/express.php", wo_express);
+        assert!(
+            exp_edges
+                .definitions
+                .iter()
+                .any(|a| a.key == "laravel-config#yc_express.url"),
+            "{:?}",
+            exp_edges.definitions
+        );
+        let ref_edges = plugin.key_edges(
+            "/project/Modules/WorkOrder/Services/WorkOrderService.php",
+            wo_service,
+        );
+        assert!(
+            ref_edges
+                .references
+                .iter()
+                .any(|a| a.key == "laravel-config#workorder.timeout"),
+            "{:?}",
+            ref_edges.references
+        );
+        assert!(
+            ref_edges
+                .references
+                .iter()
+                .any(|a| a.key == "laravel-config#yc_express.url"),
+            "{:?}",
+            ref_edges.references
+        );
+    }
+
+    #[test]
+    fn disabled_module_file_open_does_not_record_stale_config_usages() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^11.0"}}"#,
+        );
+        host.add_file("modules_statuses.json", r#"{"Active":true,"Old":false}"#);
+        let app_cfg = "<?php\nreturn [\n    'name' => 'Shop',\n];\n";
+        host.add_file("config/app.php", app_cfg);
+        let old_svc = "<?php\nclass OldService {\n    public function name() {\n        return config('app.name');\n    }\n}\n";
+        host.add_file("Modules/Old/Services/OldService.php", old_svc);
+        let active_svc = "<?php\nclass ActiveService {\n    public function name() {\n        return config('app.name');\n    }\n}\n";
+        host.add_file("Modules/Active/Services/ActiveService.php", active_svc);
+
+        let mut plugin = Laravel::default();
+        plugin.handle_events(
+            &[
+                Event::FileOpened("/project/Modules/Old/Services/OldService.php".into()),
+                Event::FileOpened("/project/Modules/Active/Services/ActiveService.php".into()),
+            ],
+            &host.invocation(),
+        );
+        let cfg_doc = doc("config/app.php", app_cfg);
+        let paths = |locs: Vec<Location>| -> Vec<String> {
+            locs.into_iter()
+                .map(|l| l.path.trim_start_matches("/project/").to_owned())
+                .collect()
+        };
+        let found = paths(plugin.definition(&cfg_doc, at(app_cfg, "name", 1)));
+        assert!(
+            found.contains(&"Modules/Active/Services/ActiveService.php".to_owned()),
+            "{found:?}"
+        );
+        assert!(
+            !found.contains(&"Modules/Old/Services/OldService.php".to_owned()),
+            "{found:?}"
+        );
+
+        let updated = "<?php\nclass ActiveService {\n    public function name() {\n        return 'static';\n    }\n}\n";
+        host.add_file("Modules/Active/Services/ActiveService.php", updated);
+        plugin.handle_events(
+            &[Event::FileSaved(
+                "/project/Modules/Active/Services/ActiveService.php".into(),
+            )],
+            &host.invocation(),
+        );
+        let after = paths(plugin.definition(&cfg_doc, at(app_cfg, "name", 1)));
+        assert!(
+            !after.contains(&"Modules/Active/Services/ActiveService.php".to_owned()),
+            "{after:?}"
+        );
+        assert!(
+            !after.contains(&"Modules/Old/Services/OldService.php".to_owned()),
+            "{after:?}"
         );
     }
 }
