@@ -85,7 +85,7 @@ const MAX_COMPLETIONS: usize = 500;
 const STATUS_ID: &str = "laravel";
 const USAGE_FILES: usize = 300;
 const MANY_CHANGES: usize = 200;
-const WATCHED: [&str; 17] = [
+const WATCHED: [&str; 18] = [
     "app/**",
     "routes/**",
     "config/**",
@@ -101,9 +101,15 @@ const WATCHED: [&str; 17] = [
     "composer.lock",
     "vendor/composer/installed.json",
     "modules_statuses.json",
+    "_ide_helper_models.php",
     ".env",
     ".env.example",
 ];
+
+fn is_ide_helper_models(path: &str) -> bool {
+    let p = path.replace('\\', "/");
+    p == "_ide_helper_models.php" || p.ends_with("/_ide_helper_models.php")
+}
 
 pub(crate) fn scope_name(method: &resources::Method) -> Option<String> {
     if let Some(rest) = method.name.strip_prefix("scope")
@@ -147,6 +153,7 @@ pub struct Laravel {
     stamps: BTreeMap<String, Option<(u64, Option<u64>)>>,
     statuses: BTreeMap<String, String>,
     route_files: BTreeMap<String, std::rc::Rc<routefiles::RouteFiles>>,
+    ide_helper: BTreeMap<String, Option<std::rc::Rc<eloquent::IdeHelperIndex>>>,
 }
 
 const EVENT_SLICE: std::time::Duration = std::time::Duration::from_millis(120);
@@ -557,6 +564,7 @@ impl Laravel {
         self.originals.clear();
         self.live.clear();
         self.route_files.clear();
+        self.ide_helper.clear();
         self.cache.clear();
     }
 
@@ -583,6 +591,9 @@ impl Laravel {
         self.facts_cache.clear();
         self.live.remove(path);
         self.stamps.remove(path);
+        if is_ide_helper_models(path) {
+            self.ide_helper.remove(&root);
+        }
         if path.replace('\\', "/").ends_with("/composer.lock")
             && self.statuses.remove(&root).is_some()
         {
@@ -1330,6 +1341,85 @@ impl Laravel {
         }
     }
 
+    pub(crate) fn ide_helper_index(
+        &mut self,
+        project: &Project,
+        root: &str,
+    ) -> Option<std::rc::Rc<eloquent::IdeHelperIndex>> {
+        if let Some(cached) = self.ide_helper.get(root) {
+            return cached.clone();
+        }
+        let parsed = project
+            .read_file("_ide_helper_models.php")
+            .ok()
+            .map(|text| std::rc::Rc::new(eloquent::IdeHelperIndex::parse(&text)));
+        self.ide_helper.insert(root.to_owned(), parsed.clone());
+        parsed
+    }
+
+    fn ide_helper_columns_for(
+        &mut self,
+        project: &Project,
+        root: &str,
+        model: &str,
+        existing: &BTreeSet<String>,
+        members: bool,
+    ) -> Vec<Entry> {
+        let Some(index) = self.ide_helper_index(project, root) else {
+            return Vec::new();
+        };
+        let fqn = self
+            .model_fqn(project, root, model)
+            .unwrap_or_else(|| model.to_owned());
+        let rel_prefix = format!("{model}.");
+        let relations: BTreeSet<String> = self
+            .cache
+            .get(RefKind::Relation, project, root)
+            .iter()
+            .filter_map(|e| e.key.strip_prefix(&rel_prefix))
+            .map(|r| r.to_ascii_lowercase())
+            .collect();
+        let abs_path = project::join(root, "_ide_helper_models.php");
+        let mut out = Vec::new();
+        for prop in index.get(&fqn, model) {
+            let lower = prop.name.to_ascii_lowercase();
+            if relations.contains(&lower) || existing.contains(&lower) || !members && !prop.column {
+                continue;
+            }
+            let detail = if prop.ty.is_empty() {
+                "_ide_helper_models".to_owned()
+            } else {
+                format!("{} · _ide_helper_models", prop.ty)
+            };
+            out.push(Entry::new(
+                prop.name.clone(),
+                Some(detail),
+                &abs_path,
+                prop.range,
+            ));
+        }
+        out
+    }
+
+    fn model_columns(
+        &mut self,
+        project: &Project,
+        root: &str,
+        model: Option<&str>,
+        table: Option<&str>,
+        members: bool,
+    ) -> Vec<Entry> {
+        let mut entries = table
+            .map(|t| self.prefixed(RefKind::Column, project, root, t))
+            .unwrap_or_default();
+        if let Some(model) = model {
+            let existing: BTreeSet<String> =
+                entries.iter().map(|e| e.key.to_ascii_lowercase()).collect();
+            entries.extend(self.ide_helper_columns_for(project, root, model, &existing, members));
+        }
+        entries
+    }
+
     fn model_text(&mut self, project: &Project, root: &str, model: &str) -> Option<String> {
         let path = self
             .cache
@@ -1467,26 +1557,27 @@ impl Laravel {
             Shape::Model => {}
         }
         let mut out = Vec::new();
-        if let Some(table) = self.model_table(project, root, &model) {
-            let model_text = self.model_text(project, root, &model).unwrap_or_default();
-            let columns: Vec<Entry> = self
-                .prefixed(RefKind::Column, project, root, &table)
-                .into_iter()
-                .map(|e| {
-                    let cast = casts::resolve(project, root, &model_text, &e.key);
-                    match (cast, e.detail.as_deref()) {
-                        (Some(c), Some(d)) => Entry {
-                            detail: Some(format!("{d} → {}", c.label)),
-                            ..e
-                        },
-                        (Some(c), None) => Entry {
-                            detail: Some(c.label),
-                            ..e
-                        },
-                        (None, _) => e,
-                    }
-                })
-                .collect();
+        let table = self.model_table(project, root, &model);
+        let model_text = self.model_text(project, root, &model).unwrap_or_default();
+        let columns: Vec<Entry> = self
+            .model_columns(project, root, Some(&model), table.as_deref(), true)
+            .into_iter()
+            .map(|e| {
+                let cast = casts::resolve(project, root, &model_text, &e.key);
+                match (cast, e.detail.as_deref()) {
+                    (Some(c), Some(d)) => Entry {
+                        detail: Some(format!("{d} → {}", c.label)),
+                        ..e
+                    },
+                    (Some(c), None) => Entry {
+                        detail: Some(c.label),
+                        ..e
+                    },
+                    (None, _) => e,
+                }
+            })
+            .collect();
+        if !columns.is_empty() {
             out.extend(items(RefKind::Column, &columns, typed, replace));
         }
         let relations: Vec<Entry> = self
@@ -2027,16 +2118,26 @@ impl Laravel {
         {
             return Some(vec![location]);
         }
-        let table = self.model_table(project, root, &model)?;
-        let column = format!("{table}.{word}");
-        let found: Vec<Location> = self
-            .cache
-            .get(RefKind::Column, project, root)
-            .iter()
-            .filter(|e| e.key == column && !e.location.path.is_empty())
-            .map(|e| e.location.clone())
+        if let Some(table) = self.model_table(project, root, &model) {
+            let column = format!("{table}.{word}");
+            let found: Vec<Location> = self
+                .cache
+                .get(RefKind::Column, project, root)
+                .iter()
+                .filter(|e| e.key == column && !e.location.path.is_empty())
+                .map(|e| e.location.clone())
+                .collect();
+            if !found.is_empty() {
+                return Some(found);
+            }
+        }
+        let fallback: Vec<Location> = self
+            .ide_helper_columns_for(project, root, &model, &BTreeSet::new(), true)
+            .into_iter()
+            .filter(|e| e.key == word && !e.location.path.is_empty())
+            .map(|e| e.location)
             .collect();
-        (!found.is_empty()).then_some(found)
+        (!fallback.is_empty()).then_some(fallback)
     }
 
     fn walk_relations(
@@ -2243,9 +2344,8 @@ impl Laravel {
                 let table = table
                     .clone()
                     .or_else(|| self.model_table(project, root, model.as_deref()?));
-                let entries = table
-                    .map(|t| self.prefixed(RefKind::Column, project, root, &t))
-                    .unwrap_or_default();
+                let entries =
+                    self.model_columns(project, root, model.as_deref(), table.as_deref(), false);
                 (RefKind::Column, entries)
             }
             Want::Relations { model, path } => {
@@ -2258,8 +2358,10 @@ impl Laravel {
             Want::RelationColumns { model, path } => {
                 let entries = self
                     .walk_relations(project, root, model, path)
-                    .and_then(|m| self.model_table(project, root, &m))
-                    .map(|t| self.prefixed(RefKind::Column, project, root, &t))
+                    .map(|m| {
+                        let table = self.model_table(project, root, &m);
+                        self.model_columns(project, root, Some(&m), table.as_deref(), false)
+                    })
                     .unwrap_or_default();
                 (RefKind::Column, entries)
             }
@@ -3327,6 +3429,7 @@ impl Laravel {
             "refresh-index" => {
                 self.cache.clear();
                 self.projects.clear();
+                self.ide_helper.clear();
                 let project = ctx.project().ok_or("open a Laravel project first")?;
                 let root = project.root()?;
                 if !project::is_laravel(&project) {
@@ -3447,6 +3550,9 @@ impl openidea_plugin::Plugin for Laravel {
                         self.hub_tables = None;
                         self.facts_cache.clear();
                         self.live.remove(path);
+                        if is_ide_helper_models(path) {
+                            self.ide_helper.remove(&root);
+                        }
                         self.reindex_usages(&project, &root, path);
                         self.forget_commands(&root, path);
                         self.cache.invalidate(&root, path);
@@ -7704,5 +7810,249 @@ return [
         );
         assert_eq!(rules("return $this->map(['helper' => 1]);"), "");
         assert_eq!(fields(""), "tenant");
+    }
+
+    #[test]
+    fn unknown_column_inspection_skips_fillable_without_migrations() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Models/Customer.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\n/** @property string $phone */\nclass Customer extends Model {\n    protected $fillable = ['name', 'email'];\n    protected $casts = ['meta' => 'array'];\n}\n",
+        );
+        let src = "<?php\nuse App\\Models\\Customer;\nCustomer::where('id', 1)->where('created_at', 'x')->where('tenant_id', 2)->get();\n";
+        let mut plugin = Laravel::default();
+        let found = plugin.findings(
+            &host.invocation().project().unwrap(),
+            "/project",
+            "/project/app/X.php",
+            src,
+        );
+        let col_findings: Vec<_> = found
+            .iter()
+            .filter(|f| f.code == "laravel.unknown-column")
+            .collect();
+        assert!(col_findings.is_empty(), "{col_findings:?}");
+    }
+
+    #[test]
+    fn unknown_column_inspection_prefers_migrations_over_fillable_and_ide_helper() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "database/migrations/2024_01_01_create_invoices_table.php",
+            "<?php\nSchema::create('invoices', function (Blueprint $table) {\n    $table->id();\n    $table->integer('total');\n});\n",
+        );
+        host.add_file(
+            "app/Models/Invoice.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass Invoice extends Model {\n    protected $fillable = ['totl'];\n}\n",
+        );
+        host.add_file(
+            "_ide_helper_models.php",
+            "<?php\nnamespace App\\Models {\n    /**\n     * @property int $id\n     * @property int $total\n     * @property int $totl\n     */\n    class Invoice extends \\Eloquent {}\n}\n",
+        );
+        let src = "<?php\nuse App\\Models\\Invoice;\nInvoice::where('totl', 1)->get();\n";
+        let mut plugin = Laravel::default();
+        let found = plugin.findings(
+            &host.invocation().project().unwrap(),
+            "/project",
+            "/project/app/X.php",
+            src,
+        );
+        let col_findings: Vec<_> = found
+            .iter()
+            .filter(|f| f.code == "laravel.unknown-column")
+            .collect();
+        assert_eq!(col_findings.len(), 1, "{col_findings:?}");
+        assert!(col_findings[0].message.contains("totl"), "{col_findings:?}");
+        assert!(
+            col_findings[0].message.contains("total"),
+            "{col_findings:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_column_inspection_uses_ide_helper_models_without_migrations() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Models/Invoice.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass Invoice extends Model {}\n",
+        );
+        host.add_file(
+            "_ide_helper_models.php",
+            "<?php\nnamespace App\\Models {\n    /**\n     * @property int $id\n     * @property string $invoice_number\n     * @property int $total_cents\n     */\n    class Invoice extends \\Eloquent {}\n}\n",
+        );
+        let src = "<?php\nuse App\\Models\\Invoice;\nInvoice::query()->where('invoice_number', 'A-1')->where('invoce_number', 'bad')->get();\n";
+        let mut plugin = Laravel::default();
+        let found = plugin.findings(
+            &host.invocation().project().unwrap(),
+            "/project",
+            "/project/app/X.php",
+            src,
+        );
+        let col_findings: Vec<_> = found
+            .iter()
+            .filter(|f| f.code == "laravel.unknown-column")
+            .collect();
+        assert_eq!(col_findings.len(), 1, "{col_findings:?}");
+        assert!(
+            col_findings[0].message.contains("invoce_number"),
+            "{col_findings:?}"
+        );
+        assert!(
+            col_findings[0].message.contains("invoice_number"),
+            "{col_findings:?}"
+        );
+    }
+
+    #[test]
+    fn column_definition_prefers_migration_and_falls_back_to_ide_helper_models() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "database/migrations/2024_01_01_create_invoices_table.php",
+            "<?php\nSchema::create('invoices', function (Blueprint $table) {\n    $table->id();\n    $table->integer('total');\n});\n",
+        );
+        host.add_file(
+            "app/Models/Invoice.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass Invoice extends Model {}\n",
+        );
+        host.add_file(
+            "_ide_helper_models.php",
+            "<?php\nnamespace App\\Models {\n    /**\n     * @property int $id\n     * @property int $total\n     * @property string $legacy_col\n     */\n    class Invoice extends \\Eloquent {}\n}\n",
+        );
+        let src = "<?php\nuse App\\Models\\Invoice;\nfunction f(Invoice $invoice) {\n    $a = $invoice->total;\n    $b = $invoice->legacy_col;\n    $c = Invoice::where('total', 1)->where('legacy_col', 'x')->get();\n    $invoice->\n}\n";
+        let d = doc("app/X.php", src);
+        let mut plugin = Laravel::default();
+
+        let total_def = plugin.definition(&d, at(src, "->total", 3));
+        assert_eq!(total_def.len(), 1, "{total_def:?}");
+        assert_eq!(
+            total_def[0].path,
+            "/project/database/migrations/2024_01_01_create_invoices_table.php"
+        );
+
+        let legacy_def = plugin.definition(&d, at(src, "->legacy_col", 3));
+        assert_eq!(legacy_def.len(), 1, "{legacy_def:?}");
+        assert_eq!(legacy_def[0].path, "/project/_ide_helper_models.php");
+        assert_eq!(legacy_def[0].range.start.line, 5);
+
+        let total_str_def = plugin.definition(&d, at(src, "'total'", 2));
+        assert_eq!(total_str_def.len(), 1, "{total_str_def:?}");
+        assert_eq!(
+            total_str_def[0].path,
+            "/project/database/migrations/2024_01_01_create_invoices_table.php"
+        );
+
+        let legacy_str_def = plugin.definition(&d, at(src, "'legacy_col'", 2));
+        assert_eq!(legacy_str_def.len(), 1, "{legacy_str_def:?}");
+        assert_eq!(legacy_str_def[0].path, "/project/_ide_helper_models.php");
+
+        let members = plugin.completion(&d, at(src, "$invoice->\n", 10), Some(">"));
+        let total_item = members.iter().find(|i| i.label == "total").unwrap();
+        assert_eq!(total_item.detail.as_deref(), Some("integer"));
+        let legacy_item = members.iter().find(|i| i.label == "legacy_col").unwrap();
+        assert_eq!(
+            legacy_item.detail.as_deref(),
+            Some("string · _ide_helper_models")
+        );
+    }
+
+    #[test]
+    fn saving_ide_helper_models_refreshes_cached_facts() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Models/Invoice.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nclass Invoice extends Model {}\n",
+        );
+        host.add_file(
+            "_ide_helper_models.php",
+            "<?php\nnamespace App\\Models {\n    /**\n     * @property int $id\n     * @property string $old_col\n     */\n    class Invoice extends \\Eloquent {}\n}\n",
+        );
+        let src = "<?php\nuse App\\Models\\Invoice;\nInvoice::where('new_col', 'ok')->get();\n";
+        let mut plugin = Laravel::default();
+        let project = host.invocation().project().unwrap();
+        let before: Vec<_> = plugin
+            .findings(&project, "/project", "/project/app/X.php", src)
+            .into_iter()
+            .filter(|f| f.code == "laravel.unknown-column")
+            .collect();
+        assert_eq!(before.len(), 1, "{before:?}");
+
+        host.add_file(
+            "_ide_helper_models.php",
+            "<?php\nnamespace App\\Models {\n    /**\n     * @property int $id\n     * @property string $new_col\n     */\n    class Invoice extends \\Eloquent {}\n}\n",
+        );
+        plugin.handle_events(
+            &[Event::FileSaved("/project/_ide_helper_models.php".into())],
+            &host.invocation(),
+        );
+        let after: Vec<_> = plugin
+            .findings(&project, "/project", "/project/app/X.php", src)
+            .into_iter()
+            .filter(|f| f.code == "laravel.unknown-column")
+            .collect();
+        assert!(after.is_empty(), "{after:?}");
+    }
+
+    #[test]
+    fn ide_helper_read_properties_are_members_but_not_columns() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Models/Member.php",
+            "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nuse Illuminate\\Notifications\\Notifiable;\nclass Member extends Model {\n    use Notifiable;\n    public function posts() { return $this->hasMany(Post::class); }\n    public function getFullNameAttribute(): string { return ''; }\n}\n",
+        );
+        host.add_file(
+            "_ide_helper_models.php",
+            "<?php\nnamespace App\\Models {\n    /**\n     * @property int $id\n     * @property string $email\n     * @property-read string $full_name\n     * @property-read \\Illuminate\\Notifications\\DatabaseNotificationCollection<int, \\Illuminate\\Notifications\\DatabaseNotification> $notifications\n     * @property-read int|null $notifications_count\n     * @property-read \\Illuminate\\Database\\Eloquent\\Collection<int, \\App\\Models\\Post> $posts\n     * @property-read int|null $posts_count\n     * @property-write string $secret\n     * @method static \\Illuminate\\Database\\Eloquent\\Builder<static>|Member query()\n     */\n    class Member extends \\Eloquent {}\n}\n",
+        );
+        let src = "<?php\nuse App\\Models\\Member;\nfunction f(Member $member) {\n    Member::where('', 1);\n    $member->\n}\n";
+        let d = doc("app/X.php", src);
+        let mut plugin = Laravel::default();
+        let columns = plugin.completion(&d, at(src, "where('", 7), Some("'"));
+        assert_eq!(labels(&columns), ["id", "email"]);
+        let members = plugin.completion(&d, at(src, "$member->\n", 9), Some(">"));
+        for name in ["id", "email", "full_name", "notifications", "posts_count"] {
+            assert!(
+                labels(&members).contains(&name),
+                "{name}: {:?}",
+                labels(&members)
+            );
+        }
+        let src = "<?php\nuse App\\Models\\Member;\nMember::where('posts_count', 1)->where('notifications', 2)->where('full_name', 3)->where('email', 4)->get();\n";
+        let mut found: Vec<String> = plugin
+            .findings(
+                &host.invocation().project().unwrap(),
+                "/project",
+                "/project/app/X.php",
+                src,
+            )
+            .into_iter()
+            .filter(|f| f.code == "laravel.unknown-column")
+            .map(|f| f.message)
+            .collect();
+        found.sort();
+        assert_eq!(found.len(), 3, "{found:?}");
     }
 }

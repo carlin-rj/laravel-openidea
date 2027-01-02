@@ -83,7 +83,7 @@ Ctrl+click on a member name after `->`:
 | A relation (`$order->user`) | the related model's class; the relation method when that model isn't indexed |
 | A column cast to an enum | the enum declaration |
 | A column cast to a class | the class or interface its `get()` returns; the cast class when `get()` returns a scalar or has no return type |
-| Any other column | the line of the migration that created it |
+| Any other column | the line of the migration that created it, or its `@property` in `_ide_helper_models.php` when migrations don't have it |
 
 On a collection (`$order->items->…`) Ctrl+click on a member does nothing.
 
