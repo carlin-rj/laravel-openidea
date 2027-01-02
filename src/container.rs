@@ -420,6 +420,281 @@ pub fn definition(project: &Project, root: &str, text: &str, cursor: usize) -> O
     found
 }
 
+pub(crate) fn form_request_fields(
+    project: &Project,
+    root: &str,
+    caller_text: &str,
+    class_name: &str,
+) -> Option<Vec<crate::index::Entry>> {
+    let fqn = resolve_class_fqn(caller_text, class_name)?;
+    let project_map = crate::modules::psr4(project, root);
+    let mut is_request = false;
+    let mut files: Vec<(String, String)> = Vec::new();
+    walk_hierarchy(
+        project,
+        &project_map,
+        false,
+        &fqn,
+        |cur_fqn, path, src, parsed| {
+            files.push((path.to_owned(), src.to_owned()));
+            let (file_ns, imports) = indexer::imports(src);
+            let ns = if file_ns.is_empty() {
+                cur_fqn
+                    .rsplit_once('\\')
+                    .map(|(n, _)| n.to_owned())
+                    .unwrap_or_default()
+            } else {
+                file_ns
+            };
+            is_request |= parsed.parents.iter().any(|parent| {
+                let parent = indexer::resolve(parent, &ns, &imports);
+                let parent = parent.trim_start_matches('\\');
+                parent.eq_ignore_ascii_case("Illuminate\\Foundation\\Http\\FormRequest")
+                    || parent.rsplit('\\').next() == Some("FormRequest")
+                        && casts::file_of(project, &project_map, parent).is_none()
+            });
+            std::ops::ControlFlow::Continue(())
+        },
+    );
+    if !is_request {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for (rel_path, src) in &files {
+        let Some((start, end)) = method_body_span(src, "rules") else {
+            continue;
+        };
+        let rules = returned_rules(&tokenize(src, start, end));
+        let abs_path = project::join(root, rel_path);
+        let lines = Lines::new(src);
+        for (key, start, end) in rules.keys {
+            let field = key.split('.').next().unwrap_or(&key);
+            if field.is_empty() || field == "*" || !seen.insert(field.to_owned()) {
+                continue;
+            }
+            out.push(crate::index::Entry::new(
+                field.to_owned(),
+                Some("validated · FormRequest".to_owned()),
+                &abs_path,
+                lines.range(src, start, end),
+            ));
+        }
+        if !rules.parent {
+            break;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+#[derive(Default)]
+struct ReturnedRules {
+    keys: Vec<(String, usize, usize)>,
+    parent: bool,
+    vars: BTreeSet<String>,
+}
+
+fn returned_rules(tokens: &[Token]) -> ReturnedRules {
+    let mut own = vec![true; tokens.len()];
+    let mut i = 0;
+    while i < tokens.len() {
+        if ident(tokens, i).is_some_and(|w| w.eq_ignore_ascii_case("function"))
+            && let Some(open) = (i + 1..tokens.len()).find(|&k| tokens[k].kind == Kind::Open('{'))
+        {
+            let close = matching_close(tokens, open).min(tokens.len());
+            own[i..close].fill(false);
+            i = close;
+        }
+        i += 1;
+    }
+    let mut rules = ReturnedRules::default();
+    for i in (0..tokens.len()).filter(|&i| own[i]) {
+        if ident(tokens, i).is_some_and(|w| w.eq_ignore_ascii_case("return")) {
+            rules.expression(tokens, &own, i + 1, statement_end(tokens, i + 1));
+        }
+    }
+    rules
+}
+
+fn statement_end(tokens: &[Token], start: usize) -> usize {
+    let mut i = start;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            Kind::Semicolon | Kind::Close(_) => return i,
+            Kind::Open(_) => i = matching_close(tokens, i),
+            _ => {}
+        }
+        i += 1;
+    }
+    tokens.len()
+}
+
+impl ReturnedRules {
+    fn expression(&mut self, tokens: &[Token], own: &[bool], start: usize, end: usize) {
+        let mut i = start;
+        while i < end {
+            let before = (i > start).then(|| &tokens[i - 1].kind);
+            match &tokens[i].kind {
+                Kind::Open('[') => {
+                    let close = matching_close(tokens, i);
+                    if !matches!(
+                        before,
+                        Some(Kind::Var(_) | Kind::Ident(_) | Kind::Close(_) | Kind::Str { .. })
+                    ) {
+                        self.array(tokens, own, i + 1, close.min(end));
+                    }
+                    i = close;
+                }
+                Kind::Open('(') => {
+                    let close = matching_close(tokens, i);
+                    match before {
+                        Some(Kind::Ident(f)) if f.eq_ignore_ascii_case("array") => {
+                            self.array(tokens, own, i + 1, close.min(end));
+                            i = close;
+                        }
+                        Some(Kind::Ident(f))
+                            if !["array_merge", "array_replace", "array_merge_recursive"]
+                                .iter()
+                                .any(|m| f.eq_ignore_ascii_case(m)) =>
+                        {
+                            i = close;
+                        }
+                        _ => {}
+                    }
+                }
+                Kind::Open(_) => i = matching_close(tokens, i),
+                Kind::Ident(w)
+                    if w.eq_ignore_ascii_case("parent")
+                        && tokens.get(i + 1).map(|t| &t.kind) == Some(&Kind::DoubleColon)
+                        && ident(tokens, i + 2)
+                            .is_some_and(|m| m.eq_ignore_ascii_case("rules")) =>
+                {
+                    self.parent = true;
+                }
+                Kind::Var(name)
+                    if !matches!(
+                        tokens.get(i + 1).map(|t| &t.kind),
+                        Some(Kind::ObjectOp | Kind::Open(_))
+                    ) && self.vars.insert(name.clone()) =>
+                {
+                    self.variable(tokens, own, name);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    fn array(&mut self, tokens: &[Token], own: &[bool], start: usize, end: usize) {
+        let mut i = start;
+        while i < end {
+            let mut stop = i;
+            while stop < end && tokens[stop].kind != Kind::Comma {
+                if matches!(tokens[stop].kind, Kind::Open(_)) {
+                    stop = matching_close(tokens, stop);
+                }
+                stop += 1;
+            }
+            let stop = stop.min(end);
+            match &tokens[i].kind {
+                Kind::Str { value, .. }
+                    if tokens.get(i + 1).map(|t| &t.kind) == Some(&Kind::DoubleArrow) =>
+                {
+                    self.keys
+                        .push((value.clone(), tokens[i].start, tokens[i].end));
+                }
+                Kind::Dot => {
+                    let value = (i..stop)
+                        .find(|&k| tokens[k].kind != Kind::Dot)
+                        .unwrap_or(stop);
+                    self.expression(tokens, own, value, stop);
+                }
+                _ => {}
+            }
+            i = stop + 1;
+        }
+    }
+
+    fn variable(&mut self, tokens: &[Token], own: &[bool], name: &str) {
+        for i in (0..tokens.len()).filter(|&i| own[i]) {
+            if !matches!(&tokens[i].kind, Kind::Var(v) if v == name) {
+                continue;
+            }
+            let kind = |k: usize| tokens.get(k).map(|t| &t.kind);
+            match (kind(i + 1), kind(i + 2), kind(i + 3), kind(i + 4)) {
+                (Some(Kind::Assign), ..) => {
+                    self.expression(tokens, own, i + 2, statement_end(tokens, i + 2));
+                }
+                (Some(Kind::Other), Some(Kind::Assign), ..) => {
+                    self.expression(tokens, own, i + 3, statement_end(tokens, i + 3));
+                }
+                (
+                    Some(Kind::Open('[')),
+                    Some(Kind::Str { value, .. }),
+                    Some(Kind::Close(']')),
+                    Some(Kind::Assign),
+                ) => self
+                    .keys
+                    .push((value.clone(), tokens[i + 2].start, tokens[i + 2].end)),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn method_body_span(text: &str, target: &str) -> Option<(usize, usize)> {
+    let tokens = tokenize(text, 0, text.len());
+    let at = (0..tokens.len()).find(|&i| {
+        ident(&tokens, i).is_some_and(|s| s.eq_ignore_ascii_case("class"))
+            && !matches!(
+                i.checked_sub(1).map(|k| &tokens[k].kind),
+                Some(Kind::DoubleColon)
+            )
+            && !matches!(
+                i.checked_sub(1).map(|k| &tokens[k].kind),
+                Some(Kind::Ident(w)) if w.eq_ignore_ascii_case("new")
+            )
+            && ident(&tokens, i + 1).is_some()
+    })?;
+    let open = (at + 2..tokens.len()).find(|&k| tokens[k].kind == Kind::Open('{'))?;
+    let body_end = matching_close(&tokens, open);
+    let mut depth = 0usize;
+    let mut j = open;
+    while j < body_end {
+        match &tokens[j].kind {
+            Kind::Open(_) => depth += 1,
+            Kind::Close(_) => depth = depth.saturating_sub(1),
+            Kind::Ident(f) if depth == 1 && f.eq_ignore_ascii_case("function") => {
+                if let Some(name) = ident(&tokens, j + 1) {
+                    let mut b = j + 2;
+                    while b < body_end
+                        && !matches!(tokens[b].kind, Kind::Open('{') | Kind::Semicolon)
+                    {
+                        if tokens[b].kind == Kind::Open('(') {
+                            b = matching_close(&tokens, b);
+                        }
+                        b += 1;
+                    }
+                    if tokens.get(b).is_some_and(|t| t.kind == Kind::Open('{')) {
+                        let close = matching_close(&tokens, b);
+                        if name.eq_ignore_ascii_case(target) {
+                            let end = tokens.get(close).map_or(text.len(), |t| t.start);
+                            return Some((tokens[b].end, end));
+                        }
+                        j = close + 1;
+                        continue;
+                    }
+                    j = b + 1;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
 fn arrow_before(text: &str, start: usize) -> Option<usize> {
     let trimmed = text[..start].trim_end();
     trimmed

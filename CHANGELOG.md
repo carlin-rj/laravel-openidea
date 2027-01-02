@@ -2,6 +2,10 @@
 
 All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [semantic versioning](https://semver.org/).
 
+## Unreleased
+
+- Form Request fields: completion and Ctrl+click after `$request->` on a typed `FormRequest` parameter now suggest the top-level keys of the array its `rules()` method returns, `parent::rules()` included, and jump to the rule definition, including requests inside enabled `nwidart/laravel-modules` modules.
+
 ## 0.19.0
 
 - Objects from the service container complete their public methods and properties after `->` and `?->`: `app(Foo::class)`, `resolve(Foo::class)`, `App::make(Foo::class)`, `app()->make(Foo::class)`, `$this->app->make(Foo::class)` and variables assigned from them. Members of parent classes, traits, interfaces and classes in `vendor` are included.

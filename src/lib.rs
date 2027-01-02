@@ -1384,14 +1384,28 @@ impl Laravel {
         {
             return Some(object_items(&members, typed, replace));
         }
-        let (model, shape) = self.chain_of(
+        let (model, shape) = match self.chain_of(
             project,
             root,
             (&doc.text, cursor),
             &access.base,
             &access.path,
             0,
-        )?;
+        ) {
+            Some(found) => found,
+            None => {
+                if access.path.is_empty()
+                    && let eloquent::Base::Var(var) = &access.base
+                    && let Some(eloquent::Origin::Class { name, many: false }) =
+                        eloquent::origin(&doc.text, cursor, var)
+                    && let Some(fields) =
+                        container::form_request_fields(project, root, &doc.text, &name)
+                {
+                    return Some(items(RefKind::Column, &fields, typed, replace));
+                }
+                return None;
+            }
+        };
         match shape {
             Shape::Many => {
                 let framework = self.cache.framework(root);
@@ -1960,14 +1974,29 @@ impl Laravel {
     ) -> Option<Vec<Location>> {
         let access = eloquent::access_at(&doc.text, cursor, true)?;
         let word = doc.text[access.start..access.end].to_owned();
-        let (model, many) = self.model_of(
+        let (model, many) = match self.model_of(
             project,
             root,
             (&doc.text, cursor),
             &access.base,
             &access.path,
             0,
-        )?;
+        ) {
+            Some(found) => found,
+            None => {
+                if access.path.is_empty()
+                    && let eloquent::Base::Var(var) = &access.base
+                    && let Some(eloquent::Origin::Class { name, many: false }) =
+                        eloquent::origin(&doc.text, cursor, var)
+                    && let Some(fields) =
+                        container::form_request_fields(project, root, &doc.text, &name)
+                    && let Some(entry) = fields.into_iter().find(|e| e.key == word)
+                {
+                    return Some(vec![entry.location]);
+                }
+                return None;
+            }
+        };
         if many {
             return None;
         }
@@ -7548,5 +7577,132 @@ return [
         let names = labels(&items);
         assert!(names.contains(&"charge"));
         assert!(names.contains(&"writeAudit"));
+    }
+
+    #[test]
+    fn resolves_form_request_fields_in_app_and_v11_modules() {
+        let host = setup();
+        host.add_file(
+            "composer.json",
+            r#"{"require":{"laravel/framework":"^11.0","nwidart/laravel-modules":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+        );
+        host.add_file("modules_statuses.json", r#"{"Billing": true}"#);
+        host.add_file(
+            "Modules/Billing/composer.json",
+            r#"{"autoload":{"psr-4":{"Modules\\Billing\\":"app/"}}}"#,
+        );
+        host.add_file(
+            "app/Http/Requests/StoreWorkOrderRequest.php",
+            "<?php\nnamespace App\\Http\\Requests;\nuse Illuminate\\Foundation\\Http\\FormRequest;\nclass StoreWorkOrderRequest extends FormRequest\n{\n    public function rules(): array\n    {\n        return [\n            'order_id' => ['required', 'integer'],\n            'items.*.sku' => 'required|string',\n            'remark' => 'nullable|string',\n        ];\n    }\n}\n",
+        );
+        host.add_file(
+            "Modules/Billing/app/Http/Requests/StoreChargeRequest.php",
+            "<?php\nnamespace Modules\\Billing\\Http\\Requests;\nuse Illuminate\\Foundation\\Http\\FormRequest;\nclass StoreChargeRequest extends FormRequest\n{\n    public function rules(): array\n    {\n        return [\n            'amount' => 'required|numeric',\n        ];\n    }\n}\n",
+        );
+        host.add_file(
+            "app/Support/PlainRules.php",
+            "<?php\nnamespace App\\Support;\nclass PlainRules\n{\n    public function rules(): array\n    {\n        return ['secret' => 'string'];\n    }\n}\n",
+        );
+        let src = "<?php\nnamespace App\\Http\\Controllers;\nuse App\\Http\\Requests\\StoreWorkOrderRequest;\nuse App\\Support\\PlainRules;\nuse Modules\\Billing\\Http\\Requests\\StoreChargeRequest;\nclass OrderController\n{\n    public function store(StoreWorkOrderRequest $request, StoreChargeRequest $charge, PlainRules $plain)\n    {\n        $id = $request->order_id;\n        $request->\n        $amount = $charge->amount;\n        $charge->\n        $x = $plain->secret;\n        $plain->\n    }\n}\n";
+        let d = doc("app/Http/Controllers/OrderController.php", src);
+        let mut plugin = Laravel::default();
+
+        let req_def = plugin.definition(&d, at(src, "->order_id", 4));
+        assert_eq!(req_def.len(), 1, "{req_def:?}");
+        assert_eq!(
+            req_def[0].path,
+            "/project/app/Http/Requests/StoreWorkOrderRequest.php"
+        );
+        assert_eq!(req_def[0].range.start.line, 8);
+
+        let req_items = plugin.completion(&d, at(src, "$request->\n", 10), Some(">"));
+        let req_names = labels(&req_items);
+        assert!(req_names.contains(&"order_id"), "{req_names:?}");
+        assert!(req_names.contains(&"items"), "{req_names:?}");
+        assert!(req_names.contains(&"remark"), "{req_names:?}");
+
+        let charge_def = plugin.definition(&d, at(src, "->amount", 4));
+        assert_eq!(charge_def.len(), 1, "{charge_def:?}");
+        assert_eq!(
+            charge_def[0].path,
+            "/project/Modules/Billing/app/Http/Requests/StoreChargeRequest.php"
+        );
+        assert_eq!(charge_def[0].range.start.line, 8);
+
+        let charge_items = plugin.completion(&d, at(src, "$charge->\n", 9), Some(">"));
+        let charge_names = labels(&charge_items);
+        assert!(charge_names.contains(&"amount"), "{charge_names:?}");
+
+        assert!(plugin.definition(&d, at(src, "->secret", 4)).is_empty());
+        assert!(
+            plugin
+                .completion(&d, at(src, "$plain->\n", 8), Some(">"))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn form_request_fields_are_only_the_keys_of_the_returned_rules() {
+        let fields = |body: &str| {
+            let host = setup();
+            host.add_file(
+                "composer.json",
+                r#"{"require":{"laravel/framework":"^11.0"},"autoload":{"psr-4":{"App\\":"app/"}}}"#,
+            );
+            host.add_file(
+                "app/Http/Requests/BaseRequest.php",
+                "<?php\nnamespace App\\Http\\Requests;\nuse Illuminate\\Foundation\\Http\\FormRequest;\nabstract class BaseRequest extends FormRequest {\n    public function rules(): array { return ['tenant' => 'required']; }\n}\n",
+            );
+            host.add_file(
+                "app/Http/Requests/StoreRequest.php",
+                &format!("<?php\nnamespace App\\Http\\Requests;\nclass StoreRequest extends BaseRequest {{\n{body}\n}}\n"),
+            );
+            let src = "<?php\nuse App\\Http\\Requests\\StoreRequest;\nfunction f(StoreRequest $request) {\n    $request->\n}\n";
+            let found = Laravel::default().completion(
+                &doc("app/X.php", src),
+                at(src, "$request->\n", 10),
+                Some(">"),
+            );
+            let mut names: Vec<String> = found
+                .iter()
+                .filter(|i| i.detail.as_deref() == Some("validated · FormRequest"))
+                .map(|i| i.label.clone())
+                .collect();
+            names.sort();
+            names.join(" ")
+        };
+        let rules = |body: &str| fields(&format!("public function rules(): array {{ {body} }}"));
+        assert_eq!(
+            rules(
+                "$types = ['draft' => 1, 'sent' => 2]; return ['type' => ['required', Rule::in(array_keys($types))], 'owner' => [Rule::exists('users')->where(fn ($q) => $q->where(['tenant_id' => 1]))], 'mode' => Rule::requiredIf(fn () => match ($this->x) { 'inner' => true, default => false }), 'nested' => ['deep' => 'x'], 'check' => function ($a) { return ['closure' => 1]; }];"
+            ),
+            "check mode nested owner type"
+        );
+        assert_eq!(
+            rules("return array_merge(parent::rules(), ['a' => 'x']);"),
+            "a tenant"
+        );
+        assert_eq!(
+            rules("return [...parent::rules(), ...['b' => 'x'], 'a.*.c' => 'x'];"),
+            "a b tenant"
+        );
+        assert_eq!(rules("return ['a' => 'x'] + parent::rules();"), "a tenant");
+        assert_eq!(rules("return ['a' => 'x'];"), "a");
+        assert_eq!(
+            rules(
+                "$rules = ['a' => 'x']; if ($this->b) { $rules['b'] = 'x'; $rules += ['c' => 'x']; } $rules = array_merge($rules, ['d' => 'x']); return $rules;"
+            ),
+            "a b c d"
+        );
+        assert_eq!(
+            rules("return $this->isMethod('post') ? ['a' => 'x'] : array('b' => 'x');"),
+            "a b"
+        );
+        assert_eq!(
+            rules("if ($this->x) { return ['a' => 'x']; } return ['b' => 'x'];"),
+            "a b"
+        );
+        assert_eq!(rules("return $this->map(['helper' => 1]);"), "");
+        assert_eq!(fields(""), "tenant");
     }
 }
