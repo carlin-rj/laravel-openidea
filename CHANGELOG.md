@@ -4,6 +4,7 @@ All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](h
 
 ## Unreleased
 
+- `nwidart/laravel-modules`: module config names now read `$moduleNameLower` / `$nameLower` and `mergeConfigFrom(...)` (including string concatenation and double-quoted interpolation) from the module's service provider, plus `alias` from `module.json`, while preserving the per-layout fallback rules (`Config/taxes.php` → `taxes.…`, `config/taxes.php` → `billing.taxes.…`). Ctrl+click on module config array keys jumps back to usages by prioritizing that module's pending files within the existing 20 ms budget, and `DocumentIndexer` emits matching Find Usages edges.
 - Container-resolved calls: member completion after `->` / `?->` and Find Usages on PHP method declarations now follow `app(Foo::class)->`, `resolve(Foo::class)->`, `App::make(Foo::class)->`, `app()->make(...)`, `$this->app->make(...)`, and local variables assigned from them, including inheritance, traits, and interfaces. All container lookups share one hierarchy walker and use `modules::psr4` so module layouts from `config/modules.php` and per-module `composer.json` behave consistently across completion, Go to Definition, and Find Usages.
 
 ## 0.18.2

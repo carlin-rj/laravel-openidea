@@ -202,6 +202,23 @@ mod tests {
             config_file("config/services/aws.php").as_deref(),
             Some("services.aws")
         );
+        assert_eq!(
+            config_file("Modules/Billing/Config/config.php").as_deref(),
+            Some("billing")
+        );
+        assert_eq!(
+            config_file("Modules/Billing/config/config.php").as_deref(),
+            Some("billing")
+        );
+        assert_eq!(
+            config_file("Modules/Billing/Config/invoice.php").as_deref(),
+            Some("invoice")
+        );
+        assert_eq!(
+            config_file("Modules/Billing/config/nested/tax.php").as_deref(),
+            Some("billing.nested.tax")
+        );
+        assert_eq!(config_file("Modules/Billing/Services/Config.php"), None);
         assert_eq!(config_file("app/config.php"), None);
         assert_eq!(
             translation_file("lang/en/messages.php").as_deref(),
