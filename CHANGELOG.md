@@ -4,7 +4,14 @@ All notable changes to Laravel OpenIDEA. The format follows [Keep a Changelog](h
 
 ## Unreleased
 
-- Form Request fields: completion and Ctrl+click after `$request->` on a typed `FormRequest` parameter now suggest the top-level keys from its `rules()` method and jump to the rule definition, including requests inside enabled `nwidart/laravel-modules` modules.
+- Form Request fields: completion and Ctrl+click after `$request->` on a typed `FormRequest` parameter now suggest the top-level keys of the array its `rules()` method returns, `parent::rules()` included, and jump to the rule definition, including requests inside enabled `nwidart/laravel-modules` modules.
+
+## 0.19.0
+
+- Objects from the service container complete their public methods and properties after `->` and `?->`: `app(Foo::class)`, `resolve(Foo::class)`, `App::make(Foo::class)`, `app()->make(Foo::class)`, `$this->app->make(Foo::class)` and variables assigned from them. Members of parent classes, traits, interfaces and classes in `vendor` are included.
+- Find Usages on a method lists the calls made through the container, including those made on a subclass or on a class that uses the trait.
+- `nwidart/laravel-modules`: config keys use the names the module's service provider gives them with `mergeConfigFrom(…)`, `$nameLower` or `$moduleNameLower`, or else the `alias` in `module.json`. Files the provider doesn't name keep the name of their layout: `Config/taxes.php` is `taxes.…` and `config/taxes.php` is `billing.taxes.…`.
+- Ctrl+click and Find Usages on a key in a module's config file list where it is read, starting with the files of that module.
 
 ## 0.18.2
 

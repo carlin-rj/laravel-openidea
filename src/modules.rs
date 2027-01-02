@@ -334,6 +334,259 @@ pub fn changes_modules(rel_path: &str) -> bool {
         || place(rel_path).is_some_and(|p| matches!(p.inner, "module.json" | "composer.json"))
 }
 
+pub fn config_file_parts(rel_path: &str) -> Option<(Place<'_>, bool, &str)> {
+    let place = place(rel_path)?;
+    let (classic, file) = if let Some(rest) = place.inner.strip_prefix("Config/") {
+        (true, rest)
+    } else {
+        (false, place.inner.strip_prefix("config/")?)
+    };
+    let stem = file.strip_suffix(".php")?;
+    (!stem.is_empty()).then_some((place, classic, stem))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleConfigInfo {
+    pub module_lower: String,
+    pub explicit_merges: Vec<(String, String)>,
+}
+
+fn parse_module_lower(provider: &str) -> Option<String> {
+    let tokens = tokenize(provider, 0, provider.len());
+    tokens
+        .windows(3)
+        .find_map(|w| match (&w[0].kind, &w[1].kind, &w[2].kind) {
+            (Kind::Var(name), Kind::Assign, Kind::Str { value, .. })
+                if matches!(name.as_str(), "moduleNameLower" | "nameLower")
+                    && !value.is_empty()
+                    && !value.contains('$') =>
+            {
+                Some(value.clone())
+            }
+            _ => None,
+        })
+}
+
+fn parse_module_alias(project: &Project, module_root: &str) -> Option<String> {
+    let path = format!("{module_root}/module.json");
+    let text = project.read_file(&path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let alias = json.get("alias")?.as_str()?.trim();
+    (!alias.is_empty()).then(|| alias.to_owned())
+}
+
+fn stem_from_merge_arg(tokens: &[Token]) -> Option<String> {
+    for tok in tokens {
+        let Kind::Str { value, .. } = &tok.kind else {
+            continue;
+        };
+        let norm = value.replace('\\', "/");
+        let lower = norm.to_ascii_lowercase();
+        if let Some(pos) = lower.rfind("config/")
+            && let Some(stem) = norm[pos + "config/".len()..].strip_suffix(".php")
+            && !stem.is_empty()
+        {
+            return Some(stem.to_owned());
+        }
+        if let Some(stem) = norm.rsplit('/').next().and_then(|f| f.strip_suffix(".php"))
+            && !stem.is_empty()
+        {
+            return Some(stem.to_owned());
+        }
+    }
+    None
+}
+
+fn replace_bare_prop(input: &str, needle: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(needle) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + needle.len()..];
+        let boundary = !after
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if boundary {
+            out.push_str(replacement);
+        } else {
+            out.push_str(needle);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn expand_merge_literal(
+    provider: &str,
+    tok: &Token,
+    value: &str,
+    module_lower: &str,
+) -> Option<String> {
+    if !value.contains('$') {
+        return Some(value.to_owned());
+    }
+    if provider.as_bytes().get(tok.start) != Some(&b'"') {
+        return None;
+    }
+    let mut expanded = value
+        .replace("{$this->moduleNameLower}", module_lower)
+        .replace("{$this->nameLower}", module_lower)
+        .replace("${this->moduleNameLower}", module_lower)
+        .replace("${this->nameLower}", module_lower);
+    expanded = replace_bare_prop(&expanded, "$this->moduleNameLower", module_lower);
+    expanded = replace_bare_prop(&expanded, "$this->nameLower", module_lower);
+    (!expanded.contains(['$', '{', '}'])).then_some(expanded)
+}
+
+fn key_from_merge_arg(provider: &str, tokens: &[Token], module_lower: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i].kind {
+            Kind::Str { value, .. } => {
+                out.push_str(&expand_merge_literal(
+                    provider,
+                    &tokens[i],
+                    value,
+                    module_lower,
+                )?);
+                i += 1;
+            }
+            Kind::Var(v) if v == "this" => {
+                if tokens.get(i + 1).is_some_and(|t| t.kind == Kind::ObjectOp)
+                    && let Some(Kind::Ident(prop)) = tokens.get(i + 2).map(|t| &t.kind)
+                    && (prop == "moduleNameLower" || prop == "nameLower")
+                {
+                    out.push_str(module_lower);
+                    i += 3;
+                } else {
+                    return None;
+                }
+            }
+            Kind::Dot => {
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty() && !trimmed.contains(['$', '{', '}'])).then(|| trimmed.to_owned())
+}
+
+fn parse_merge_config_calls(provider: &str, module_lower: &str) -> Vec<(String, String)> {
+    if !provider.contains("mergeConfigFrom") {
+        return Vec::new();
+    }
+    let tokens = tokenize(provider, 0, provider.len());
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < tokens.len() {
+        let is_merge = matches!(&tokens[i].kind, Kind::Ident(n) if n.eq_ignore_ascii_case("mergeConfigFrom"))
+            && tokens[i + 1].kind == Kind::Open('(');
+        if !is_merge {
+            i += 1;
+            continue;
+        }
+        let open = i + 1;
+        let mut depth = 0usize;
+        let mut close = tokens.len();
+        let mut comma = None;
+        for (k, tok) in tokens.iter().enumerate().skip(open) {
+            match tok.kind {
+                Kind::Open(_) => depth += 1,
+                Kind::Close(_) => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        close = k;
+                        break;
+                    }
+                }
+                Kind::Comma if depth == 1 && comma.is_none() => {
+                    comma = Some(k);
+                }
+                _ => {}
+            }
+        }
+        if let Some(comma_idx) = comma
+            && close > comma_idx
+        {
+            let arg0 = &tokens[open + 1..comma_idx];
+            let arg1 = &tokens[comma_idx + 1..close];
+            if let (Some(stem), Some(key)) = (
+                stem_from_merge_arg(arg0),
+                key_from_merge_arg(provider, arg1, module_lower),
+            ) {
+                out.push((stem.to_ascii_lowercase(), key));
+            }
+        }
+        i = close.saturating_add(1);
+    }
+    out
+}
+
+pub fn config_info(project: &Project, module_root: &str, module_name: &str) -> ModuleConfigInfo {
+    let provider_paths = [
+        format!("{module_root}/Providers/{module_name}ServiceProvider.php"),
+        format!("{module_root}/app/Providers/{module_name}ServiceProvider.php"),
+    ];
+    let mut providers = Vec::new();
+    let mut module_lower = None;
+    for path in provider_paths {
+        if let Ok(text) = project.read_file(&path) {
+            if module_lower.is_none() {
+                module_lower = parse_module_lower(&text);
+            }
+            providers.push(text);
+            break;
+        }
+    }
+    let module_lower = module_lower
+        .or_else(|| parse_module_alias(project, module_root))
+        .unwrap_or_else(|| module_name.to_ascii_lowercase());
+    let mut explicit_merges = Vec::new();
+    for text in &providers {
+        explicit_merges.extend(parse_merge_config_calls(text, &module_lower));
+    }
+    ModuleConfigInfo {
+        module_lower,
+        explicit_merges,
+    }
+}
+
+pub fn config_prefixes_with(info: &ModuleConfigInfo, classic: bool, stem: &str) -> Vec<String> {
+    let stem_lower = stem.to_ascii_lowercase();
+    let mut explicit = Vec::new();
+    for (s, key) in &info.explicit_merges {
+        if *s == stem_lower && !explicit.contains(key) {
+            explicit.push(key.clone());
+        }
+    }
+    if !explicit.is_empty() {
+        return explicit;
+    }
+    if stem_lower == "config" {
+        return vec![info.module_lower.clone()];
+    }
+    let dotted = stem.replace('/', ".");
+    if classic
+        || dotted == info.module_lower
+        || dotted.starts_with(&format!("{}.", info.module_lower))
+    {
+        return vec![dotted];
+    }
+    vec![format!("{}.{dotted}", info.module_lower)]
+}
+
+pub fn config_prefixes(project: &Project, rel_path: &str) -> Vec<String> {
+    if let Some((place, classic, stem)) = config_file_parts(rel_path) {
+        let info = config_info(project, place.root, place.name);
+        return config_prefixes_with(&info, classic, stem);
+    }
+    crate::keyrefs::config_file(rel_path).into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +733,75 @@ mod tests {
         assert!(has("Modules\\Billing\\", "Modules/Billing/app/"));
         assert!(has("Modules\\", "Modules/"));
         assert_eq!(map[0].0, "Modules\\Billing\\");
+    }
+
+    #[test]
+    fn parses_module_lower_with_comments_visibility_and_whitespace() {
+        assert_eq!(
+            parse_module_lower(
+                "<?php\nclass P { protected string $nameLower = 'fatura'; // alias\n}"
+            )
+            .as_deref(),
+            Some("fatura")
+        );
+        assert_eq!(
+            parse_module_lower("<?php\nclass P {\n    public   $moduleNameLower\n        =\n        \"work_order\";\n}").as_deref(),
+            Some("work_order")
+        );
+        assert_eq!(
+            parse_module_lower("<?php\nclass P { protected string $nameLower = \"{$prefix}\"; }"),
+            None
+        );
+    }
+
+    #[test]
+    fn resolves_merge_config_interpolation_and_preserves_layout_prefixes() {
+        let host = MockHost::install();
+        host.add_file("composer.json", COMPOSER);
+        host.add_file("modules_statuses.json", r#"{"Billing":true}"#);
+        host.add_file(
+            "Modules/Billing/Providers/BillingServiceProvider.php",
+            concat!(
+                "<?php\n",
+                "class BillingServiceProvider {\n",
+                "    protected string $nameLower = 'fatura'; // alias\n",
+                "    public function register() {\n",
+                "        $this->mergeConfigFrom(module_path($this->name, 'config/taxes.php'), \"{$this->nameLower}.taxes\");\n",
+                "        $this->mergeConfigFrom(module_path($this->name, 'config/dynamic.php'), \"{$prefix}.dynamic\");\n",
+                "        $this->mergeConfigFrom(module_path($this->name, 'config/plain.php'), '{$this->nameLower}.plain');\n",
+                "        $this->mergeConfigFrom(module_path($this->name, 'config/concat.php'), $this->nameLower . '.concat');\n",
+                "    }\n",
+                "}\n",
+            ),
+        );
+        let p = project();
+        assert_eq!(
+            config_prefixes(&p, "Modules/Billing/config/taxes.php"),
+            ["fatura.taxes"]
+        );
+        assert_eq!(
+            config_prefixes(&p, "Modules/Billing/config/dynamic.php"),
+            ["fatura.dynamic"]
+        );
+        assert_eq!(
+            config_prefixes(&p, "Modules/Billing/config/plain.php"),
+            ["fatura.plain"]
+        );
+        assert_eq!(
+            config_prefixes(&p, "Modules/Billing/config/concat.php"),
+            ["fatura.concat"]
+        );
+        assert_eq!(
+            config_prefixes(&p, "Modules/Billing/Config/classic.php"),
+            ["classic"]
+        );
+        assert_eq!(
+            config_prefixes(&p, "Modules/Billing/config/app.php"),
+            ["fatura.app"]
+        );
+        assert_eq!(
+            config_prefixes(&p, "Modules/Billing/config/config.php"),
+            ["fatura"]
+        );
     }
 }
